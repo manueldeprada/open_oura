@@ -41,6 +41,17 @@ pub struct PreviousBedtime {
     pub major: bool,
 }
 
+/// How a new period treats the previous bedtimes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviousRule {
+    /// It grows over the ones it overlaps.
+    #[default]
+    Grow,
+    /// It only has to end 15 minutes after the latest of their ends. For comparing with captures
+    /// made under this earlier rule.
+    LatestEnd,
+}
+
 /// Rejected arguments (status 13): no motion, no heart-rate period, `avg_temp`
 /// zero, or mismatched motion and timestamp lengths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,6 +472,7 @@ fn estimate_end(st: &State, ts: u64, hint: u64) -> u64 {
 
 /// Output vector plus the push filter state.
 struct Out {
+    rule: PreviousRule,
     st_end: u64,
     st_has: bool,
     known: Vec<(u64, u64)>,
@@ -468,13 +480,18 @@ struct Out {
 }
 
 impl Out {
-    fn new(previous: &[PreviousBedtime]) -> Self {
+    fn new(previous: &[PreviousBedtime], rule: PreviousRule) -> Self {
+        if rule == PreviousRule::LatestEnd {
+            let st_end = previous.iter().map(|p| p.end_ms).max().unwrap_or(0);
+            return Out { rule, st_end, st_has: st_end > 0, known: Vec::new(), v: Vec::new() };
+        }
         let known: Vec<(u64, u64)> = previous
             .iter()
             .filter(|p| p.start_ms != 0 && p.end_ms > p.start_ms)
             .map(|p| (p.start_ms, p.end_ms))
             .collect();
         Out {
+            rule,
             st_end: known.iter().map(|p| p.1).max().unwrap_or(0),
             st_has: !known.is_empty(),
             known,
@@ -483,6 +500,10 @@ impl Out {
     }
 
     fn push(&mut self, start: u64, end: u64, flag: u8) {
+        if self.rule == PreviousRule::LatestEnd {
+            self.push_after_latest_end(start, end, flag);
+            return;
+        }
         if start == 0 || end <= start {
             return;
         }
@@ -519,6 +540,17 @@ impl Out {
         self.st_end = self.st_end.max(hi);
         self.st_has = true;
     }
+
+    /// `push` under [`PreviousRule::LatestEnd`].
+    fn push_after_latest_end(&mut self, start: u64, end: u64, flag: u8) {
+        if start == 0 || end == 0 || (self.st_has && self.st_end.wrapping_add(900_000) > end) {
+            return;
+        }
+        let start = if start.wrapping_add(54_000_000) < end { end.wrapping_sub(54_000_000) } else { start };
+        self.v.push((start, end, flag & 1));
+        self.st_end = end;
+        self.st_has = true;
+    }
 }
 
 /// Close a candidate period and push it.
@@ -540,10 +572,11 @@ fn find(
     temp: &[u16],
     hr: &[(u64, u64)],
     previous: &[PreviousBedtime],
+    rule: PreviousRule,
     naps: bool,
 ) -> Vec<Period> {
     *st = State::new();
-    let mut out = Out::new(previous);
+    let mut out = Out::new(previous, rule);
     let temp2: Vec<u16> = temp.iter().flat_map(|&x| [x, x]).collect();
     let mut ts: u64 = 0;
     for i in 0..m.len() {
@@ -882,6 +915,7 @@ pub fn normalize(
 /// the last call left behind.
 pub struct Detector {
     st: State,
+    rule: PreviousRule,
 }
 
 impl Default for Detector {
@@ -893,8 +927,14 @@ impl Default for Detector {
 impl Detector {
     /// A detector in its initial state (all counters zero).
     pub fn new() -> Self {
+        Self::with_rule(PreviousRule::default())
+    }
+
+    /// [`Detector::new`] with the given rule for previous bedtimes.
+    pub fn with_rule(rule: PreviousRule) -> Self {
         Detector {
             st: State::zeroed(),
+            rule,
         }
     }
 
@@ -934,6 +974,7 @@ impl Detector {
             temp,
             hr_periods,
             previous,
+            self.rule,
             report_naps,
         ))
     }
@@ -1147,6 +1188,23 @@ mod tests {
         use super::*;
         include!("vectors/bedtime.rs");
         vector_tests!();
+
+        /// The vectors whose output depends on the rule, under the earlier one.
+        #[test]
+        fn latest_end_rule_matches_reference() {
+            let changed: [(usize, &[(u64, u64, bool)]); 4] = [
+                (10, &[(1790000749000, 1790021509000, true)]),
+                (11, &[]),
+                (12, &[]),
+                (13, &[(1790001079000, 1790016499000, true)]),
+            ];
+            for (i, v) in VECTORS.iter().enumerate() {
+                let want = changed.iter().find(|c| c.0 == i).map_or(v.out, |c| c.1);
+                let got = run_vector(&mut Detector::with_rule(PreviousRule::LatestEnd), v).unwrap();
+                let got: Vec<_> = got.iter().map(|p| (p.start_ms, p.end_ms, p.major)).collect();
+                assert_eq!(got, want, "case {i}");
+            }
+        }
     }
 
 

@@ -6,7 +6,7 @@
 //! [`window_start`]. The events it reads are motion (tag 0x47), temperature (0x46), state change
 //! (0x45) and feature session (0x6c).
 
-use super::bedtime::{detect_bedtime, Period, PreviousBedtime};
+use super::bedtime::{Detector, Period, PreviousBedtime, PreviousRule};
 use super::sleepstaging::events::AppClock;
 use serde_json::Value;
 
@@ -279,7 +279,13 @@ pub fn previous(
 /// Runs the detector on assembled inputs. Periods under a minute are dropped; `None` when the
 /// arguments are rejected (no resting-HR period).
 pub fn run(a: &Assembled, previous: &[PreviousBedtime]) -> Option<Vec<Period>> {
-    let res = detect_bedtime(&a.motion, &a.motion_ts, &a.temp, &a.temp_ts, &a.hr, DEFAULT_AVG_TEMP_CENTI, previous, true)
+    run_with_rule(a, previous, PreviousRule::default())
+}
+
+/// [`run`] with the given rule for previous bedtimes.
+pub fn run_with_rule(a: &Assembled, previous: &[PreviousBedtime], rule: PreviousRule) -> Option<Vec<Period>> {
+    let res = Detector::with_rule(rule)
+        .detect_bedtime(&a.motion, &a.motion_ts, &a.temp, &a.temp_ts, &a.hr, DEFAULT_AVG_TEMP_CENTI, previous, true)
         .ok()?;
     Some(res.into_iter().filter(|p| (p.end_ms - p.start_ms) as i64 >= MIN_PERIOD_MS).collect())
 }
@@ -449,6 +455,8 @@ pub struct SyncDetector {
     pub gated: bool,
     /// Store every period as returned.
     pub append_only: bool,
+    /// How new periods treat the stored ones they overlap.
+    pub previous_rule: PreviousRule,
     /// See the type's documentation; [`SETTLE_MS`] in [`detect_history`].
     pub settle_ms: i64,
     /// End of the previous batch that ran.
@@ -502,7 +510,7 @@ impl SyncDetector {
         let win = window_start(&self.detected, &self.confirmed, true, self.tz_hours, batch.start_ms, batch.end_ms);
         let prev = previous(&self.detected, &self.confirmed, true, win, batch.end_ms);
         self.last_end_ms = Some(batch.end_ms);
-        let periods = assemble(ev, win, batch.end_ms, batch.last_event_ms).and_then(|a| run(&a, &prev))?;
+        let periods = assemble(ev, win, batch.end_ms, batch.last_event_ms).and_then(|a| run_with_rule(&a, &prev, self.previous_rule))?;
         self.store(&periods, batch.end_ms);
         Some(periods)
     }
