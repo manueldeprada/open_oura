@@ -29,7 +29,7 @@ each is ported; this index is the status table.
 | Nightly temperature + baseline | `nightly_temperature_calculate @ 0x10c9e4` (Android 7.26.0; 7-sample median → 30-sample windows → second-highest maximum, counting ties), baseline subtraction | `oura-analysis::temperature` | ✅ aggregation ported + tested on generated controls; [version scope and evidence](temperature.md) |
 | Breathing rate | `breathing_rate_calculate_averages @ 0x27342c` (IBI→RR @4 Hz→12-tap IIR) | - | ◐ IIR coefficients recovered; 4 Hz resample kernel unresolved - deferred |
 | Sleep durations / efficiency / latency | `calculate_sleep_score_numerical @ 0x1f4444` (decodes 30 s nibble stages) | `oura-analysis::sleep` | ✅ decode+summary ported (aggregation reconstructed) |
-| Sleep score + contributors | `ecore_sleep_score_calculate @ 0x1f5c20`; limits `…_init_limits_v2 @ 0x1f5b20` (from age byte) | - | ◐ limits + sleep_timing recovered; contributor mapper `FUN_001f5e64` not in export - needs re-decompile |
+| Sleep score + contributors | - | `oura-analysis::sleep_score`, `sleep_inputs` | ✅ implemented: weighted combiner of nine curve inputs, age-dependent limits, timing contributor; inputs derived from stage and motion series |
 | Sleep debt | `sleep_debt_calculate @ 0x215658` | `oura-analysis::sleep_debt` | ✅ ported + tested |
 | Readiness score + contributors | - | `oura-analysis::readiness` | ✅ implemented: classic eight-contributor score with baselines, temperature and rest-mode caps, and the grouped second readiness |
 | Rest/recovery mode | - | `oura-analysis::rest_recovery` | ✅ implemented: period to state, recovery days, ring-event state machine, 30-period history |
