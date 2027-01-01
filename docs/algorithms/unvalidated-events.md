@@ -18,10 +18,7 @@ fields. The handler `@ address` is cited in `crates/oura-protocol/src/events.rs`
 
 | Tag | Event | Field confidence | How to trigger / validate |
 | --- | --- | --- | --- |
-| `0x49` | sleep_summary_1 | offsets only (abs time needs header) | after a processed sleep period |
-| `0x4c` | sleep_summary_2 | structure only (u64/u16/u32, names TBD) | after a processed sleep period |
-| `0x4f` | sleep_summary_3 | structure (3 fields are ÷8 fixed-point) | after a processed sleep period |
-| `0x58` | sleep_summary_4 | structure only | after a processed sleep period |
+| `0x49` | sleep_summary_1 | two u16 minute offsets; matches `bedtime_period` (see below), flag still emitted | written after a processed sleep period |
 | `0x7e`/`0x7f` | real_steps_features | bit-unpacked fields, names TBD | walk with the step feature on |
 | `0x86` | aohr_event | fields (bpm, quality, 1920 ms interval) | no toggle — rides on daytime HR (enabled); appears when worn |
 | `0x84` | ambient_event | i16 @ 5 min, units TBD | appears with ambient sensing |
@@ -29,10 +26,25 @@ fields. The handler `@ address` is cited in `crates/oura-protocol/src/events.rs`
 | `0x88` | atlas_raw_bioz_data | delta-coded i32 stream | same backend gate as `0x87` |
 | `0x61`/`0x11` | charging_time | u32 (units TBD) | **not emitted in normal use** — charge-end comes via `charging_ended_statistics` (0x20/0x27) instead; likely needs a full low→full cycle or is Ring-3-only |
 
+## Ring 3 notes
+
+- **Sleep summaries `0x49`, `0x4c`, `0x4f`, `0x58`.** Each set is written shortly after a `bedtime_period`
+  (`0x76`), `0x49` one decisecond after. The two `0x49` offsets, in minutes, equal the event time minus
+  `bedtime_start_ds` and `bedtime_end_ds` of the preceding `0x76`, divided by 600 ds per minute, up to the
+  truncation of the fractional minute. `0x4c` holds stage durations, the lowest heart rate and its time, a
+  score, the wake-up count and the latency; `0x4f` breath rate, heart rate, sleep midpoint and restless
+  periods; `0x58` seven score contributors. They were compared with the computed values of 5 or 6 nights of
+  one wearer, and the doc comments of their decoders give the differences.
+- **`0x80` (`green_ibi_quality_event`) is written by a Ring 3** as well as a Ring 5, mostly in the daytime.
+- **`0x6d` (`meas_quality_event`)**: a Ring 3 writes these rows every 12 s with four samples each, much more
+  often than the 3 minutes expected for batched samples, so the samples are returned without timestamps.
+- **`0x61` binary bodies.** Bodies with a known subtype are decoded as binary even when every byte is
+  printable. Rows stored as `{"ascii": ...}` by an earlier version are re-decoded once when the database opens.
+- **`0x6e`, `0x77`, `0x4a`, `0x62`, `0x65`, `0x66`** are decoded. `0x86` and `0x84` decoders exist; a Ring 3
+  does not write these tags.
+
 ## Not decoded (low value / diagnostic only)
 
-`0x61` debug subtypes other than charging/battery (sleep_statistics `0x09`,
-afe_stats `0x28`, ppg_signal_quality `0x35`, fuel_gauge `0x14`, …) are device
-diagnostics; they're tagged `{kind:"debug_data", subtype, raw}` and left raw.
-Raw-PPG streams (`0x67/0x68/0x81`) and on-demand measurements (`0x62/0x65/0x66`)
-are decoded elsewhere via the RData path or not yet needed.
+The `0x61` debug subtypes without a decoder (for example ppg_signal_quality `0x35`) are device diagnostics;
+they keep their name and raw body (`{kind, subtype, name, raw}`). The raw-PPG streams `0x67` and `0x68` are
+decoded elsewhere via the RData path or not yet needed.

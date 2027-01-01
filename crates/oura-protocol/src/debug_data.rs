@@ -1,8 +1,7 @@
-//! Decoders for the binary `debug_data` (tag `0x61`) subtypes, from the dispatch of the native
-//! `parse_api_debug_data` and the `parse_*` function of each subtype (the event parser).
+//! Decoders for the binary `debug_data` (tag `0x61`) subtypes.
 //!
 //! Byte 0 of the body is the subtype, offsets below are body offsets, integers are
-//! little-endian. Each decoder checks the native minimum length and returns `None` below it,
+//! little-endian. Each decoder checks its minimum length and returns `None` below it,
 //! so a short body falls back to the raw record in `events::decode_debug_data`. A tick is
 //! 1/32768 s. Layouts were checked against one ring and one firmware version unless a doc says
 //! otherwise.
@@ -350,8 +349,8 @@ fn afe_param_set(p: &[u8]) -> Value {
 /// the closed-loop LED current changes. `afe_hwid` 1 is the MAX86171, 2 the MAX86173, 3 the
 /// MAX86178; only hardware id 1 occurs and only its bit layout is decoded, other ids keep
 /// the raw parameter bytes. A body has one parameter set (8 bytes, 1745 rows) or two
-/// (14 bytes, 2154 rows, slot 0 and slot 1). The reference decoder requires 12 bytes, so it
-/// rejects the one-set form; its bit layout is assumed to be the same. In the capture
+/// (14 bytes, 2154 rows, slot 0 and slot 1). The one-set form is assumed to have the same bit
+/// layout. In the capture
 /// `adc_range`, `dac_offset`, `average`, `hr_feature_mask`, tint and both `setlng` fields never
 /// vary. The meaning of `led_range` and of the channel ids (10, 12, 13, 14) is not established.
 fn afe_ppg_settings(b: &[u8]) -> Option<Value> {
@@ -369,11 +368,10 @@ fn afe_ppg_settings(b: &[u8]) -> Option<Value> {
     Some(json!({
         "afe_hwid": b[1],
         "sets": decoded,
-        "accepted_by_native": b.len() >= 12,
     }))
 }
 
-/// Reasons a charge ended (`0x20`), from the native `ChargingEndedReasons`.
+/// Reasons a charge ended (`0x20`).
 pub fn charging_ended_reason_name(code: u8) -> Option<&'static str> {
     Some(match code {
         0 => "not_ended",
@@ -1027,13 +1025,11 @@ mod tests {
             (Some(1), Some(13))
         );
         assert_eq!(second["ppg2_channel_pd"], "pd1+pd2");
-        assert_eq!(v["accepted_by_native"], true);
         // one-set form, 9th bit of led_range from p4 bit 7
         let v = decode(&hex::decode("3301a0f000cc8001").unwrap()).unwrap();
         assert_eq!(v["sets"].as_array().unwrap().len(), 1);
         assert_eq!(v["sets"][0]["led_current_ma"], 120.0);
         assert_eq!(v["sets"][0]["led_range"], 257);
-        assert_eq!(v["accepted_by_native"], false);
         assert!(
             decode(&hex::decode("3302c00601cc0008").unwrap()).unwrap()["sets"][0]["raw"]
                 .is_string()

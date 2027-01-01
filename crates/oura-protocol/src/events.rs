@@ -53,6 +53,34 @@ impl RingEvent {
     }
 }
 
+/// A stored event as the analysis helpers (`power`, `battery_health`, `gaps`, `ring_sleep`,
+/// `time_zone`) take it: ring time in deciseconds, tag and raw body, in the order the ring
+/// delivered them. Ring time restarts at a reboot (`ring_start`, `0x41`).
+#[derive(Clone, Copy, Debug)]
+pub struct RawEvent<'a> {
+    pub ring_ds: i64,
+    pub tag: u8,
+    pub body: &'a [u8],
+}
+
+/// Split events at each `ring_start` (`0x41`): ring time restarts at a reboot, so times only compare
+/// inside one segment. The `ring_start` itself opens its segment. Events before the first one form
+/// the first segment.
+pub fn boot_segments<'a, 'b>(events: &'b [RawEvent<'a>]) -> Vec<&'b [RawEvent<'a>]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, e) in events.iter().enumerate() {
+        if e.tag == 0x41 && i > start {
+            out.push(&events[start..i]);
+            start = i;
+        }
+    }
+    if start < events.len() {
+        out.push(&events[start..]);
+    }
+    out
+}
+
 /// Decode an event body for a given tag. Public entry point for re-decoding
 /// events already stored raw (e.g. after adding new decoders).
 pub fn decode_event_body(tag: u8, body: &[u8]) -> Option<serde_json::Value> {
@@ -119,8 +147,9 @@ fn decode_body(tag: u8, body: &[u8]) -> Option<serde_json::Value> {
         0x85 => decode_rtc_beacon(body),
         // ibi_and_amplitude_event: 14-byte packed 6× (IBI delta ms, amplitude).
         0x60 => decode_ibi_amplitude(body),
+        0x6e => decode_spo2_ibi_amplitude(body),
         // alert_event: single alert-type byte.
-        0x56 => decode_first_byte(body, "alert_type"),
+        0x56 => decode_alert(body),
         // motion_period: header byte + packed 2-bit motion levels (4/byte, MSB-first).
         // From the native parser `parse_api_motion_period @ 0x3c7cd8`.
         0x6b => decode_motion_period(body),
@@ -129,8 +158,16 @@ fn decode_body(tag: u8, body: &[u8]) -> Option<serde_json::Value> {
         0x6c => decode_feature_session(body),
         // BLE/radio telemetry + self-test diagnostics. Identified from the native
         // parser registration table; bodies preserved (layouts are device-internal).
-        0x5b => decode_telemetry(body, "ble_connection_ind"), // parse_api_ble_connection_ind @ 0x3c6118
-        0x79 => decode_telemetry(body, "self_test_data"), // parse_api_selftest_data_event @ 0x3ca74c
+        0x5b => crate::ble_connection::decode(body)
+            .or_else(|| decode_telemetry(body, "ble_connection_ind")),
+        0x62 => crate::on_demand::decode_meas(body),
+        0x65 => crate::on_demand::decode_session(body),
+        0x66 => crate::on_demand::decode_motion(body),
+        0x79 => crate::self_test::decode(body)
+            .or_else(|| decode_telemetry(body, "self_test_data")),
+        0x6d => decode_meas_quality(body),
+        0x77 => decode_spo2_dc(body),
+        0x4a => decode_ppg_amplitude(body),
         0x82 => decode_telemetry(body, "scan_start"),     // parse_api_scan_start @ 0x3cbe20
         0x83 => decode_telemetry(body, "scan_end"),       // parse_api_scan_end @ 0x3cc43c
         // ── Ported from the native parser, NOT YET VALIDATED against captured
@@ -178,17 +215,16 @@ fn decode_ascii(body: &[u8]) -> Option<serde_json::Value> {
     }
 }
 
-/// `ring_start` (tag `0x41`): the boot record the ring emits once on start-up
-/// (observed right after a factory reset).
+/// `ring_start` (tag `0x41`): the boot record the ring emits on start-up (observed right
+/// after a factory reset). Fields: a `u32` reset-reason bit map, a flag
+/// byte, then the firmware, bootloader and API version triplets (checked byte for byte
+/// against the `DeviceInfo` response of the same ring).
 ///
-/// Layout recovered by correlating a captured body against the `DeviceInfo`
-/// response read from the *same* ring over `0x08`: bytes 5..14 are byte-for-byte
-/// the firmware, bootloader and API version triplets that command reports, in
-/// that order. The leading `u32` and the byte at offset 4 are not identified —
-/// only one sample has been observed, so they are surfaced verbatim rather than
-/// guessed at.
+/// Flag byte: bit 0 `hard_fault_indicator`, bit 1 `ring_factory_reset_state`, bit 2
+/// `ring_debug_fw_used`, bits 3 to 6 `ring_type`, bit 7 unused. The one captured row has
+/// `0x22` (factory reset, ring type 4).
 ///
-/// `[u32 LE reason][u8 unknown][fw a.b.c][bootloader a.b.c][api a.b.c]`
+/// `[u32 LE reason][u8 flags][fw a.b.c][bootloader a.b.c][api a.b.c]`
 fn decode_ring_start(body: &[u8]) -> Option<serde_json::Value> {
     if body.len() < 14 {
         return None;
@@ -199,25 +235,43 @@ fn decode_ring_start(body: &[u8]) -> Option<serde_json::Value> {
             .collect::<Vec<_>>()
             .join(".")
     };
+    let flags = body[4];
     Some(serde_json::json!({
         "reason": u32::from_le_bytes([body[0], body[1], body[2], body[3]]),
-        "unknown_byte_4": body[4],
+        "flags": flags,
+        "hard_fault": flags & 1 != 0,
+        "factory_reset": flags & 2 != 0,
+        "debug_fw": flags & 4 != 0,
+        "ring_type": (flags >> 3) & 0x0f,
         "firmware_version": v3(&body[5..8]),
         "bootloader_version": v3(&body[8..11]),
         "api_version": v3(&body[11..14]),
     }))
 }
 
+/// `time_sync` (tag `0x42`): `u64` UTC seconds, then (9-byte form) an `i8` time zone in
+/// half-hours, valid -23..=27 (`timezone_s` is that times 1800). Older
+/// four-byte bodies carry only a `u32`. Phone anchors written by `oura-store` are a `u32`
+/// followed by `"phone"` and are tagged `"source":"phone"`.
 fn decode_time_sync(body: &[u8]) -> Option<serde_json::Value> {
     if body.len() < 4 {
         return None;
     }
-    let unix = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
     if body.get(4..) == Some(b"phone") {
-        Some(serde_json::json!({ "unix_time": unix, "source": "phone" }))
-    } else {
-        Some(serde_json::json!({ "unix_time": unix }))
+        let unix = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        return Some(serde_json::json!({ "unix_time": unix, "source": "phone" }));
     }
+    if body.len() >= 9 {
+        let unix = u64::from_le_bytes(body[0..8].try_into().unwrap());
+        let tz = body[8] as i8;
+        let mut v = serde_json::json!({ "unix_time": unix });
+        if (-23..=27).contains(&tz) {
+            v["timezone_s"] = serde_json::json!(tz as i32 * 1800);
+        }
+        return Some(v);
+    }
+    let unix = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+    Some(serde_json::json!({ "unix_time": unix }))
 }
 
 /// `user_information` (tag `0x5c`): the anthropometric profile the ring keeps for
@@ -265,7 +319,32 @@ fn decode_state_text(body: &[u8]) -> Option<serde_json::Value> {
         .trim_end_matches('\0')
         .trim()
         .to_string();
-    Some(serde_json::json!({ "state": body[0], "text": text }))
+    let mut v = serde_json::json!({ "state": body[0], "text": text });
+    if let Some(n) = ring_state_name(body[0]) {
+        v["state_name"] = serde_json::json!(n);
+    }
+    Some(v)
+}
+
+/// Ring power/wear state of `state_change` (`0x45`) and `wear_event` (`0x53`).
+/// `charging_phase` (8) is the charger state.
+pub fn ring_state_name(state: u8) -> Option<&'static str> {
+    Some(match state {
+        1 => "not_in_finger",
+        2 => "finger_detection",
+        3 => "finger_user_active",
+        4 => "finger_user_in_rest",
+        5 => "finger_hr_user_active",
+        6 => "finger_hr_user_in_rest",
+        7 => "out_of_power",
+        8 => "charging_phase",
+        9 => "ring_hibernate_low_power",
+        20 => "production_diagnostic",
+        21 => "production_testing",
+        22 => "production_testing_charging",
+        30 => "hw_test",
+        _ => return None,
+    })
 }
 
 /// Decode a body of one or more little-endian `i16` temperatures in centi-degrees
@@ -298,16 +377,36 @@ fn decode_green_ibi_quality(body: &[u8]) -> Option<serde_json::Value> {
     let mut ibi_ms = Vec::new();
     let mut quality = Vec::new();
     let mut hr_bpm = Vec::new();
+    let mut validity = Vec::new();
+    let mut hr_bpm_strict = Vec::new();
+    let mut hr_bpm_unflagged = Vec::new();
     for p in body.chunks_exact(2) {
         let ibi = ((p[1] & 0x07) as u16) | ((p[0] as u16) << 3);
         let q = (p[1] >> 3) & 0x03;
+        validity.push(p[1] >> 5);
         if q == 1 && (300..=2000).contains(&ibi) {
             hr_bpm.push(60_000u32 / ibi as u32);
+            if p[1] >> 5 == 0 {
+                hr_bpm_strict.push(60_000u32 / ibi as u32);
+            }
+            if p[1] >> 5 != 7 {
+                hr_bpm_unflagged.push(60_000u32 / ibi as u32);
+            }
         }
         ibi_ms.push(ibi);
         quality.push(q);
     }
-    Some(serde_json::json!({ "ibi_ms": ibi_ms, "quality": quality, "hr_bpm": hr_bpm }))
+    // `validity` (bits 5 to 7 of the second byte, 0..=7): 0 is clean, 1 to 6 rise with motion (the
+    // nearest `motion_event` has 11.0 motion seconds at 0, 18.2 at 1 and 22.4 at 6; the median rate
+    // goes from 68 to 88 bpm, so these look like real rates during activity), and 7 is a separate
+    // flagged class (no extra motion, 16% of beats above 100 bpm against 1.6% at 0). Over 159,867
+    // `quality == 1` beats: `hr_bpm_strict` keeps validity 0 (82%, for rest and sleep) and
+    // `hr_bpm_unflagged` keeps everything but validity 7 (98.7%, for daytime). Inside 24 bedtime
+    // windows validity 7 holds 667 of 30,116 beats (2.2%) and 40% of the beats above 100 bpm.
+    Some(serde_json::json!({
+        "ibi_ms": ibi_ms, "quality": quality, "hr_bpm": hr_bpm, "hr_bpm_strict": hr_bpm_strict, "hr_bpm_unflagged": hr_bpm_unflagged,
+        "validity": validity,
+    }))
 }
 
 /// A body of little-endian `u16` samples under a single key (ambient, intensity).
@@ -322,12 +421,13 @@ fn decode_u16_samples(body: &[u8], key: &str) -> Option<serde_json::Value> {
     Some(serde_json::json!({ key: v }))
 }
 
-/// `cva_raw_ppg_data` (tag 0x81): raw PPG ADC samples. The stream is stateful
-/// across records: `0x80` marks the next three bytes as a signed 24-bit absolute
-/// sample, all other bytes are signed i8 deltas from the previous sample. This
-/// stateless event decoder starts from zero for each body; streaming callers that
-/// need exact continuity should carry the last value across adjacent `0x81`
-/// records.
+/// `cva_raw_ppg_data` (tag 0x81): raw PPG ADC samples at 50 Hz. The delta stream
+/// is continuous across records: `0x80` marks the next three bytes as a signed
+/// 24-bit absolute sample, all other bytes are signed i8 deltas from the previous
+/// sample, and a marker can be split between two records. This stateless event
+/// decoder starts from zero for each body and reads a marker cut by the end of
+/// the body as a delta, so it is exact only for a body that is a whole stream.
+/// Use [`decode_cva_ppg_stream`] for a measurement.
 fn decode_cva_raw_ppg(body: &[u8]) -> Option<serde_json::Value> {
     if body.is_empty() {
         return None;
@@ -360,6 +460,61 @@ fn decode_cva_raw_ppg(body: &[u8]) -> Option<serde_json::Value> {
     )
 }
 
+/// Decode the `0x81` bodies of one measurement (consecutive events, in order) as one
+/// delta stream. A marker split across records is joined; a marker cut by the end
+/// of the last body is dropped. Checked against 12 stored measurements (equal in
+/// length and value).
+pub fn decode_cva_ppg_stream<'a, I>(bodies: I) -> Vec<i32>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let data: Vec<u8> = bodies.into_iter().flatten().copied().collect();
+    let mut samples = Vec::with_capacity(data.len());
+    let mut acc: i32 = 0;
+    let mut i = 0usize;
+    while i < data.len() {
+        if data[i] == 0x80 {
+            if i + 3 >= data.len() {
+                break;
+            }
+            let raw =
+                (data[i + 1] as u32) | ((data[i + 2] as u32) << 8) | ((data[i + 3] as u32) << 16);
+            acc = if raw & 0x80_0000 != 0 {
+                (raw | 0xff00_0000) as i32
+            } else {
+                raw as i32
+            };
+            i += 4;
+        } else {
+            acc += i32::from(data[i] as i8);
+            i += 1;
+        }
+        samples.push(acc);
+    }
+    samples
+}
+
+/// Sampling rate of `cva_raw_ppg_data` and of the models that read it.
+pub const CVA_PPG_SAMPLE_RATE_HZ: u32 = 50;
+/// Samples per segment the CVA and PPG foundation models accept (30 s at 50 Hz).
+pub const CVA_PPG_SEGMENT_LEN: usize = 1500;
+
+/// Group `0x81` events `(ring_timestamp in deciseconds, body)`, sorted by time, into
+/// measurements (a gap above 2 s starts a new one) and decode each as a stream.
+/// A measurement shorter than [`CVA_PPG_SEGMENT_LEN`] is returned as is; model
+/// runners discard those.
+pub fn cva_ppg_measurements<'a>(events: &[(u32, &'a [u8])]) -> Vec<Vec<i32>> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for i in 1..=events.len() {
+        if i == events.len() || events[i].0.saturating_sub(events[i - 1].0) > 20 {
+            out.push(decode_cva_ppg_stream(events[start..i].iter().map(|e| e.1)));
+            start = i;
+        }
+    }
+    out
+}
+
 /// `rtc_beacon` (tag 0x85): high-precision wall-clock anchor, 1-second granular.
 fn decode_rtc_beacon(body: &[u8]) -> Option<serde_json::Value> {
     if body.len() < 10 {
@@ -389,11 +544,13 @@ fn decode_activity_info(body: &[u8]) -> Option<serde_json::Value> {
             (m * 100.0).round() / 100.0
         })
         .collect();
-    Some(serde_json::json!({ "state": state, "met": met }))
+    // Byte 0 is `step_count` in the reference field list; `state` is the earlier name of the same byte.
+    Some(serde_json::json!({ "state": state, "step_count": state, "met": met }))
 }
 
 /// `spo2_event`: a header byte then one SpO2 % per sample (1 Hz). A trailing
-/// `0xff` is a "continued" sentinel, not a sample.
+/// `0xff` is the `flush` flag, not a sample. The 2-byte
+/// header-plus-flush form carries no sample and returns `None`.
 fn decode_spo2(body: &[u8]) -> Option<serde_json::Value> {
     if body.len() < 2 {
         return None;
@@ -406,7 +563,14 @@ fn decode_spo2(body: &[u8]) -> Option<serde_json::Value> {
     if spo2.is_empty() {
         return None;
     }
-    Some(serde_json::json!({ "spo2_percent": spo2 }))
+    // Header: low nibble `beat_index`, high nibble `beat_offset` in 128 ms units (the last
+    // beat is `beat_offset * 128` ms before the event time). The trailing `0xff` is `flush`.
+    Some(serde_json::json!({
+        "spo2_percent": spo2,
+        "beat_index": body[0] & 0x0f,
+        "beat_offset_ms": (body[0] >> 4) as u32 * 128,
+        "flush": end < body.len(),
+    }))
 }
 
 /// Sleep-stage hypnogram: a header byte then 2-bit phase codes (4 per byte,
@@ -463,6 +627,154 @@ fn decode_ibi_amplitude(body: &[u8]) -> Option<serde_json::Value> {
     Some(serde_json::json!({ "ibi_ms": ibi_ms, "amplitude": amplitude, "hr_bpm": hr_bpm }))
 }
 
+/// `meas_quality_event` (tag `0x6d`), body length exactly 13. Byte 0 is a variant (0 or 1).
+/// Variant 0 has four signed 24-bit `cqi` values at 1 + 3 i. Variant 1 has three samples at 1 +
+/// 4 i, each a signed 24-bit `cqi` and a signed byte `pqi`. Variant 1 does not occur in the
+/// capture, and `pqi` is 0 for variant 0.
+///
+/// The nominal sample spacing is 180 s, but in the capture the events come every 12.0 s with
+/// four samples each, so consecutive samples are 3.0 s apart (lag-1 correlation 0.74 within and
+/// 0.746 across event boundaries). The samples are therefore returned without timestamps. `cqi`
+/// is -311 to -1 (median -65) and rises towards 0 in the 7 to 85 s before a daytime-HR session
+/// starts (597 of 603 runs end a median 7.1 s before a `feature_session` start).
+fn decode_meas_quality(body: &[u8]) -> Option<serde_json::Value> {
+    if body.len() != 13 {
+        return None;
+    }
+    let signed24 = |i: usize| (((body[i] as i32) | (body[i + 1] as i32) << 8 | (body[i + 2] as i32) << 16) << 8) >> 8;
+    let (cqi, pqi): (Vec<i32>, Vec<i32>) = match body[0] {
+        0 => ((0..4).map(|k| signed24(1 + 3 * k)).collect(), vec![0; 4]),
+        1 => (
+            (0..3).map(|k| signed24(1 + 4 * k)).collect(),
+            (0..3).map(|k| body[4 + 4 * k] as i8 as i32).collect(),
+        ),
+        _ => return None,
+    };
+    Some(serde_json::json!({ "variant": body[0], "cqi": cqi, "pqi": pqi }))
+}
+
+/// Per-event fields of `spo2_dc_event` (tag `0x77`): `(channel, beat_index, shift, absolute,
+/// deltas)`. See [`decode_spo2_dc`].
+fn parse_spo2_dc(body: &[u8]) -> Option<(u8, u8, u8, Option<u32>, Vec<i32>)> {
+    let &b0 = body.first()?;
+    let abs = b0 & 0x40 != 0;
+    let (absolute, rest) = if abs {
+        if body.len() < 4 {
+            return None;
+        }
+        (Some(body[1] as u32 | (body[2] as u32) << 8 | (body[3] as u32) << 16), &body[4..])
+    } else {
+        (None, &body[1..])
+    };
+    let shift = (b0 >> 4) & 3;
+    let deltas = rest
+        .iter()
+        .map(|&d| {
+            let d = d as i8 as i32;
+            d.signum() * (d.abs() << shift)
+        })
+        .collect();
+    Some((b0 >> 7, b0 & 0x0f, shift, absolute, deltas))
+}
+
+/// `spo2_dc_event` (tag `0x77`): the DC (non-pulsatile) level of one optical channel, one
+/// sample per beat. The level of a channel runs on across events, so one body is not enough to
+/// get levels; [`spo2_dc_samples`] does that.
+///
+/// `[b0: bits 0-3 beat_index, bits 4-5 delta shift, bit 6 absolute flag, bit 7 channel]
+/// [u24 absolute DC if the flag is set][n x i8 deltas]`
+///
+/// An absolute value replaces the running value and is the first sample; each delta byte `d`
+/// adds `sign(d) * (|d| << shift)` and yields one sample. Absolute values of
+/// `0x80000` and above are glitches (the capture has some up to 11.7 million). There is one DC sample
+/// per `0x6e` beat of the same channel (1.00, range 0.93 to 1.04 over 430 ten-minute windows).
+/// The event time is the time of the last sample, as for `0x6e`; earlier samples have no time of
+/// their own, so sample `i` of `n` belongs to the `0x6e` beat nearest the event time minus
+/// `n - 1 - i` beats. The beat counters of `0x77` and `0x6e` do not share an offset, and 43% of
+/// events do not continue the previous counter of their channel, so associate by time.
+fn decode_spo2_dc(body: &[u8]) -> Option<serde_json::Value> {
+    let (channel, beat_index, shift, absolute, deltas) = parse_spo2_dc(body)?;
+    Some(serde_json::json!({
+        "channel_id": channel,
+        "beat_index": beat_index,
+        "shift": shift,
+        "absolute": absolute,
+        "deltas": deltas,
+    }))
+}
+
+/// DC samples of both channels from `spo2_dc_event` bodies in ring-time order. Each channel
+/// starts at its first absolute value, so deltas before it are dropped.
+pub fn spo2_dc_samples<'a, I>(bodies: I) -> [Vec<i32>; 2]
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut out: [Vec<i32>; 2] = [Vec::new(), Vec::new()];
+    let mut level: [Option<i64>; 2] = [None, None];
+    for body in bodies {
+        let Some((ch, _, _, absolute, deltas)) = parse_spo2_dc(body) else { continue };
+        let ch = ch as usize;
+        if let Some(a) = absolute {
+            level[ch] = Some(a as i64);
+            out[ch].push(a as i32);
+        }
+        for d in deltas {
+            if let Some(l) = level[ch].as_mut() {
+                *l += d as i64;
+                out[ch].push(*l as i32);
+            }
+        }
+    }
+    out
+}
+
+/// `ppg_amplitude` (tag `0x4a`), every 30 s. Only the first `u16` (`/ 65535`) is consumed as
+/// `cv_ppg_amplitude` (zero in 56% of rows; the nonzero rows lie inside SpO2 windows, 3177 of
+/// 3181 within 30 s of a `0x60`). Bytes 2 to 9 are four more `u16` of unknown meaning:
+/// small counts (1 to 83) with `c1 >= c2 >= c3 >= c4` in all 2139 rows where any is nonzero,
+/// like cumulative counts above four rising thresholds. The thresholded quantity is unknown.
+fn decode_ppg_amplitude(body: &[u8]) -> Option<serde_json::Value> {
+    if body.len() < 2 {
+        return None;
+    }
+    let mut v = serde_json::json!({ "amplitude": le16(body, 0) as f64 / 65535.0 });
+    if body.len() >= 10 {
+        v["threshold_counts"] = serde_json::json!((1..5).map(|k| le16(body, 2 * k)).collect::<Vec<_>>());
+    }
+    Some(v)
+}
+
+/// `spo2_ibi_and_amplitude_event` (tag `0x6e`): six beats of one optical channel,
+/// body length exactly 13.
+///
+/// `[b0: bits 0-3 beat_index, bits 4-6 amplitude shift, bit 7 channel][6 x u8 ibi / 8 ms]
+/// [6 x u8 amplitude >> shift]`
+///
+/// The event time is the time of the sixth beat; `beat_offsets_ms[k]` is the time of beat `k`
+/// relative to it (the negative sum of the later intervals). The two channels alternate strictly
+/// and `beat_index` advances by 6 mod 16 per event within a channel (39,093 of 39,093 pairs), so
+/// a gap marks a lost event. Against the green `0x60` beats of the same events, the six
+/// intervals agree within 16 ms in 5,925 of 7,182 cases (median mean difference 4.3 ms, the
+/// 8 ms quantum). Which LED each channel is has not been established.
+fn decode_spo2_ibi_amplitude(body: &[u8]) -> Option<serde_json::Value> {
+    if body.len() != 13 {
+        return None;
+    }
+    let shift = (body[0] >> 4) & 7;
+    let ibi_ms: Vec<u16> = body[1..7].iter().map(|&b| b as u16 * 8).collect();
+    let amplitude: Vec<u32> = body[7..13].iter().map(|&b| (b as u32) << shift).collect();
+    let beat_offsets_ms: Vec<i32> = (0..6)
+        .map(|k| -(ibi_ms[k + 1..].iter().map(|&i| i as i32).sum::<i32>()))
+        .collect();
+    Some(serde_json::json!({
+        "beat_index": body[0] & 0x0f,
+        "channel_id": body[0] >> 7,
+        "ibi_ms": ibi_ms,
+        "amplitude": amplitude,
+        "beat_offsets_ms": beat_offsets_ms,
+    }))
+}
+
 /// `spo2_r_pi_event` (Ring 5 tag `0x8b`): a header byte then 3-byte samples of
 /// `(R-ratio: u16 big-endian / 16384, perfusion index: u8/255 × 0.05)`. The R
 /// ratio feeds Oura's (proprietary) SpO2 curve; we surface R and PI directly.
@@ -502,7 +814,11 @@ fn decode_sleep_acm_period(body: &[u8]) -> Option<serde_json::Value> {
         r4(q12(body[8], body[9])),
         r4(q12(body[10], body[11])),
     ];
-    Some(serde_json::json!({ "acm_mad": vals }))
+    Some(serde_json::json!({
+        "acm_mad": vals,
+        "tmean": vals[0], "max": vals[1], "iqr": vals[2],
+        "mad_tmean": vals[3], "mad_max": vals[4], "mad_iqr": vals[5],
+    }))
 }
 
 /// `sleep_period_information_2` (tag `0x6a`): one per-window sleep sample. From
@@ -518,11 +834,11 @@ fn decode_sleep_acm_period(body: &[u8]) -> Option<serde_json::Value> {
 /// | 3   | u8      | `dzci`         | `× 0.0625`                    |
 /// | 4   | u8      | `breath`       | `÷ 8` (breaths/min)           |
 /// | 5   | u8      | `breath_v`     | `÷ 8`                         |
-/// | 6   | u8      | `motion_count` | integer, native range `0..119`|
+/// | 6   | u8      | `motion_count` | integer, range `0..=120`       |
 /// | 7   | i8      | `sleep_state`  | integer, native range `0..2`  |
 /// | 8   | u16 LE  | `cv`           | `÷ 65536`                     |
 ///
-/// The native parser throws `RepNumericRangeError` when `motion_count >= 120` or
+/// The reference decoder rejects the body when `motion_count > 120` or
 /// `sleep_state >= 3`; we mirror that by rejecting the body (returning `None`) so a
 /// corrupt frame is dropped rather than decoded. `mzci`/`dzci`/`cv` are Oura-
 /// internal signal metrics kept under their protobuf names.
@@ -532,8 +848,8 @@ fn decode_sleep_period_info(body: &[u8]) -> Option<serde_json::Value> {
     }
     let motion_count = body[6];
     let sleep_state = body[7] as i8;
-    // Native range guards (parse_api_sleep_period_info): reject out-of-range frames.
-    if motion_count >= 120 || !(0..3).contains(&(sleep_state as i32)) {
+    // Range guards: 121 and up is rejected.
+    if motion_count > 120 || !(0..3).contains(&(sleep_state as i32)) {
         return None;
     }
     let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
@@ -629,11 +945,24 @@ fn decode_bedtime_period(body: &[u8]) -> Option<serde_json::Value> {
 }
 
 /// A single leading byte under a named key.
-fn decode_first_byte(body: &[u8], key: &str) -> Option<serde_json::Value> {
-    body.first().map(|&b| serde_json::json!({ key: b }))
+/// `alert_event` (tag `0x56`): one `alert_type` byte.
+fn decode_alert(body: &[u8]) -> Option<serde_json::Value> {
+    let &t = body.first()?;
+    let mut v = serde_json::json!({ "alert_type": t });
+    if let Some(n) = match t {
+        1 => Some("sitting"),
+        2 => Some("low_battery"),
+        3 => Some("shutdown_out_of_power"),
+        4 => Some("shutdown_factory_reset"),
+        5 => Some("shutdown_production_mode"),
+        _ => None,
+    } {
+        v["alert_name"] = serde_json::json!(n);
+    }
+    Some(v)
 }
 
-/// Map an event tag to its name. Mirrors the Android app's event taxonomy.
+
 /// `motion_period` (tag `0x6b`): a compact activity timeline. The header byte
 /// packs `type` (bits 6-7), the sample count of the final byte (bits 4-5), and a
 /// low nibble; each subsequent byte holds four 2-bit motion levels (0-3), MSB
@@ -656,12 +985,15 @@ fn decode_motion_period(body: &[u8]) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "period_type": period_type,
         "low_nibble": low_nibble,
+        // the low nibble is a sequence number: +1 mod 16 per event, so a gap
+        // marks a lost event (330 of 330 consecutive pairs in a 331-row capture)
+        "sequence_number": low_nibble,
         "motion_levels": levels,
     }))
 }
 
 /// `feature_session` (tag `0x6c`): start/stop markers for an on-ring measurement
-/// feature. `feature_id` (byte 0, < 8), `session_status` (byte 1, 0-12), and an
+/// feature. `feature_id` (byte 0, the capability id), `session_status` (byte 1, 0-12), and an
 /// optional `value` (u16 LE) for feature-specific payloads. From the native parser
 /// `parse_api_feature_session @ 0x3c1de0`.
 fn decode_feature_session(body: &[u8]) -> Option<serde_json::Value> {
@@ -675,13 +1007,41 @@ fn decode_feature_session(body: &[u8]) -> Option<serde_json::Value> {
     if let Some(name) = session_status_name(body[1]) {
         v["status_name"] = serde_json::json!(name);
     }
+    if let Some(n) = capability_name(body[0]) {
+        v["capability_name"] = serde_json::json!(n);
+    }
+    // byte 2 is the session version, byte 3 a feature flag (`meditation_measurement`
+    // of daytime HR v4, `high_frequency_mode` of SpO2 v3)
+    if body.len() >= 3 {
+        v["version"] = serde_json::json!(body[2]);
+    }
     if body.len() >= 4 {
+        v["feature_flag"] = serde_json::json!(body[3]);
         v["value"] = serde_json::json!(u16::from_le_bytes([body[2], body[3]]));
     }
     if body.len() > 2 {
         v["payload"] = serde_json::json!(hex::encode(&body[2..]));
     }
     Some(v)
+}
+
+/// Name of a `feature_session` capability (byte 0). Only the ids
+/// seen in captures or named in the event list are listed.
+pub fn capability_name(id: u8) -> Option<&'static str> {
+    Some(match id {
+        2 => "daytime_hr",
+        3 => "exercise_hr",
+        4 => "spo2",
+        8 => "resting_hr",
+        11 => "real_steps",
+        13 => "cva_ppg_sampler",
+        18 => "raw_data_sampler",
+        19 => "aohr",
+        21 => "atlas",
+        26 => "eda",
+        30 => "hr_broadcasting",
+        _ => return None,
+    })
 }
 
 /// Name of a `feature_session` status. A manual workout writes 0 then 2,
@@ -751,47 +1111,73 @@ fn decode_sleep_summary_1(body: &[u8]) -> Option<serde_json::Value> {
     }))
 }
 
-/// `sleep_summary_2` (tag `0x4c`): 14-byte record (u64, u16, u32). Field
-/// names/units unresolved in the decompile.
+/// `sleep_summary_2` (tag `0x4c`): 14 bytes, little-endian, written once after each
+/// `bedtime_period`. Durations are counts of
+/// 30 s periods, times are 30 s periods from the start of the sleep window.
+///
+/// `[u16 wake][u16 rem][u16 light][u16 deep][u16 time of lowest HR][u8 lowest HR]
+/// [u8 sleep quality score][u8 wake-up count][u8 sleep onset latency]`
+///
+/// Checked against logged sleep inputs on 5 nights: lowest HR is 0 to 2 bpm above the logged
+/// value, latency 30 to 120 s shorter. The ring stages sleep itself, so durations differ.
 fn decode_sleep_summary_2(body: &[u8]) -> Option<serde_json::Value> {
     if body.len() != 14 {
         return None;
     }
     Some(serde_json::json!({
-        "field_a_u64": u64::from_le_bytes(body[0..8].try_into().unwrap()),
-        "field_b_u16": le16(body, 8),
-        "field_c_u32": le32(body, 10),
-        "_status": "unvalidated",
+        "wake_30s": le16(body, 0),
+        "rem_30s": le16(body, 2),
+        "light_30s": le16(body, 4),
+        "deep_30s": le16(body, 6),
+        "lowest_hr_time_30s": le16(body, 8),
+        "lowest_hr": body[10],
+        "sleep_quality_score": body[11],
+        "wake_up_count": body[12],
+        "latency_30s": body[13],
     }))
 }
 
-/// `sleep_summary_3` (tag `0x4f`): 11-byte record; three fields are `>>3`
-/// (÷8 fixed-point) in the parser.
+/// `sleep_summary_3` (tag `0x4f`): 11 bytes. Breath rates
+/// and the heart rate are fixed point with 3 fraction bits, truncated to integers by the
+/// parser. `midpoint_of_sleep` is in minutes (462 for a window whose midpoint the logged
+/// input puts at 469). `highest_temperature` and `got_up_count` are 0 on all captured nights while the
+/// logged input has 3619 to 3686 (centi-degrees) and 0 to 1.
+///
+/// `[u8>>3 avg breath][u8>>3 breath sd][u16>>3 avg HR][u16 midpoint][u16 highest temperature]
+/// [u16 restless periods][u8 got-up count]`
 fn decode_sleep_summary_3(body: &[u8]) -> Option<serde_json::Value> {
     if body.len() != 11 {
         return None;
     }
     Some(serde_json::json!({
-        "field_a": body[0] >> 3,
-        "field_b": body[1] >> 3,
-        "field_c": (le16(body, 2) >> 3) as u8,
-        "field_d_u32": le32(body, 4),
-        "field_e_u16": le16(body, 8),
-        "field_f_u8": body[10],
-        "_status": "unvalidated",
+        "average_breath_rate": body[0] >> 3,
+        "std_dev_breath_rate": body[1] >> 3,
+        "average_heart_rate": (le16(body, 2) >> 3) as u8,
+        "midpoint_of_sleep": le16(body, 4),
+        "highest_temperature": le16(body, 6),
+        "restless_period_count": le16(body, 8),
+        "got_up_count": body[10],
     }))
 }
 
-/// `sleep_summary_4` (tag `0x58`): 7-byte record (u32, u16, u8).
+/// `sleep_summary_4` (tag `0x58`): seven score contributors, one byte each. On 6 nights `total`
+/// rises with total sleep (6 for 48 min, 87 for 458 min), `rem` with REM time, `deep` is 99 or
+/// 100 on every full night, `efficiency` rises with sleep over bedtime window (86 to 97),
+/// `latency` with latency (70 to 89).
+///
+/// `[total][deep][rem][efficiency][latency][disturbances][circadian alignment]`
 fn decode_sleep_summary_4(body: &[u8]) -> Option<serde_json::Value> {
     if body.len() != 7 {
         return None;
     }
     Some(serde_json::json!({
-        "field_a_u32": le32(body, 0),
-        "field_b_u16": le16(body, 4),
-        "field_c_u8": body[6],
-        "_status": "unvalidated",
+        "total_sleep_contrib": body[0],
+        "deep_sleep_contrib": body[1],
+        "rem_sleep_contrib": body[2],
+        "efficiency_contrib": body[3],
+        "latency_contrib": body[4],
+        "disturbances_contrib": body[5],
+        "circadian_alignment_contrib": body[6],
     }))
 }
 
@@ -1063,8 +1449,9 @@ fn decode_atlas_raw_bioz(body: &[u8]) -> Option<serde_json::Value> {
 
 /// `debug_data` subtype `0x24`: `[0x24, pct, mV (u16 le), flags]`. Bit 1 of `flags` is
 /// `charging`, bit 0 is `in_charger`; bits 2..7 were 0 in all 278 captured events. The
-/// four-byte form has no flags byte. A ring seated on the charger reports `charging`
-/// until full, then `in_charger` alone (100 %). Bit assignment: 5 events with one bit set (docs/algorithms/metrics.md).
+/// four-byte form has no flags byte. A ring seated on the charger reports `charging` until
+/// full, then `in_charger` alone (100 %). Bit assignment: 5 events with one bit set
+/// (docs/algorithms/metrics.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatteryLevelChanged {
     pub battery_pct: u8,
@@ -1089,9 +1476,8 @@ impl BatteryLevelChanged {
     }
 }
 
-/// Name of a `debug_data` subtype (first body byte), from the dispatch table of the native
-/// `parse_api_debug_data`. Ids the table rejects (3 to 6, 8, 0x0b, 0x13, 0x16, 0x2f, 0x30,
-/// 0x39, 0x3b, 0x40 to 0x49 and above 0x4a) return `None`.
+/// Name of a `debug_data` subtype (first body byte). Unassigned ids (3 to 6, 8, 0x0b, 0x13,
+/// 0x16, 0x2f, 0x30, 0x39, 0x3b, 0x40 to 0x49 and above 0x4a) return `None`.
 pub fn debug_subtype_name(subtype: u8) -> Option<&'static str> {
     Some(match subtype {
         0x02 => "hr_settings_data",
@@ -1153,12 +1539,12 @@ fn is_printable(b: &[u8]) -> bool {
     b.iter().all(|&b| b == 0 || (0x20..0x7f).contains(&b))
 }
 
-/// `debug_data` (tag `0x61`): a subtype byte then a subtype-specific record. The native
-/// `parse_api_debug_data` always dispatches on the subtype, so a body whose subtype is in
+/// `debug_data` (tag `0x61`): a subtype byte then a subtype-specific record. The
+/// subtype decides the format, so a body whose subtype is in
 /// [`debug_subtype_name`] is binary even when every byte is printable (for example
 /// `24 20 00 00 00`, battery 32 %, 0 mV). Subtypes without a decoder here keep the raw body
-/// under their native name. Subtype `0x04` is printable text after the subtype byte
-/// (`brx;p;47;65`, `Tsf;<unix>`) that the native table rejects. Other bodies are ASCII when
+/// under their name. Subtype `0x04` is printable text after the subtype byte
+/// (`brx;p;47;65`, `Tsf;<unix>`) outside the table. Other bodies are ASCII when
 /// printable and raw otherwise.
 fn decode_debug_data(body: &[u8]) -> Option<serde_json::Value> {
     if body.is_empty() {
@@ -1280,6 +1666,15 @@ pub fn event_name(tag: u8) -> &'static str {
         0x82 => "scan_start",
         0x83 => "scan_end",
         0x85 => "rtc_beacon",
+        0x7b => "spo2_stable_event",
+        0x7c => "spo2_combo_event",
+        0x84 => "ambient_event",
+        0x86 => "aohr_event",
+        0x87 => "atlas_metadata",
+        0x88 => "atlas_raw_bioz_data",
+        0x8c => "eda_raw_data",
+        0x8e => "rdata_page_event",
+        0x8f => "rdata_session_event",
         _ => "unknown",
     }
 }
@@ -1446,6 +1841,39 @@ fn read_varint(data: &[u8]) -> Option<(u64, usize)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cva_ppg_stream_joins_split_markers() {
+        // First four 0x81 events of a real measurement (14139104..14139107). The marker
+        // `80 49 35 | 06` is split between the third and fourth event, and the fourth
+        // event ends with the first byte of the next marker. The 37 samples equal the
+        // first 37 samples stored for this measurement.
+        let hex = [
+            "80B33F06EFDAE5BDB6CDB6B1B1A1",
+            "A0A09A8B9DA48BA5A79C94A5A294",
+            "918B81A3809635069D88CE804935",
+            "0680A8360680463806807D390680",
+        ];
+        let bodies: Vec<Vec<u8>> = hex
+            .iter()
+            .map(|h| {
+                (0..h.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+                    .collect()
+            })
+            .collect();
+        let s = decode_cva_ppg_stream(bodies.iter().map(|b| b.as_slice()));
+        assert_eq!(s.len(), 37);
+        assert_eq!(&s[..5], &[409523, 409506, 409468, 409441, 409374]);
+        assert_eq!(&s[32..36], &[406665, 406857, 407208, 407622]);
+        // Per-body decoding reads the split marker as deltas and drifts.
+        let wrong = decode_cva_raw_ppg(&bodies[2]).unwrap();
+        assert_ne!(
+            wrong["ppg_samples"][5].as_i64().unwrap(),
+            s[5 + 14 + 14] as i64
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -1509,7 +1937,7 @@ mod tests {
         assert_eq!(v["kind"], "battery_level_changed");
         assert_eq!(v["battery_pct"], 32);
         assert_eq!(v["charging"], false);
-        // known subtype without a decoder keeps its raw body under the native name
+        // known subtype without a decoder keeps its raw body under its name
         let v = decode_debug_data(&[0x28, 1, 2, 3]).unwrap();
         assert_eq!(v["name"], "afe_statistics_values");
         assert_eq!(v["raw"], "28010203");
@@ -1517,9 +1945,133 @@ mod tests {
         let v = decode_debug_data(b"\x04brx;p;47;65").unwrap();
         assert_eq!(v["kind"], "debug_text");
         assert_eq!(v["ascii"], "brx;p;47;65");
-        // ids the native table rejects stay raw
+        // ids outside the table stay raw
         assert!(debug_subtype_name(0x3b).is_none());
         assert_ne!(debug_subtype_name(0x32), debug_subtype_name(0x34));
+    }
+
+    #[test]
+    fn decodes_named_fields_of_small_events() {
+        let v = decode_state_text(b"\x08chg. detected").unwrap();
+        assert_eq!(v["state_name"], "charging_phase");
+        assert_eq!(decode_alert(&[2]).unwrap()["alert_name"], "low_battery");
+        // ring_start flags: hard fault, debug fw, ring type 4
+        let v = decode_ring_start(&hex::decode("0400000025020c03010001020100").unwrap()).unwrap();
+        assert_eq!((v["hard_fault"].clone(), v["debug_fw"].clone()), (true.into(), true.into()));
+        assert_eq!(v["ring_type"], 4);
+        // feature_session: capability, version, flag
+        let v = decode_feature_session(&[2, 1, 4, 0]).unwrap();
+        assert_eq!(v["capability_name"], "daytime_hr");
+        assert_eq!((v["version"].as_u64(), v["feature_flag"].as_u64()), (Some(4), Some(0)));
+        // green ibi: validity is bits 5-7 of the second byte; quality bits 3-4
+        let v = decode_green_ibi_quality(&[100, 0b1100_1000 | 5]).unwrap();
+        assert_eq!(v["validity"][0], 6);
+        // validity 0 and quality 1 keep the beat in `hr_bpm_strict`; validity 7 is the only one
+        // `hr_bpm_unflagged` drops
+        let v = decode_green_ibi_quality(&[100, 0b0000_1000 | 5, 100, 0b0010_1000 | 5, 100, 0b1110_1000 | 5]).unwrap();
+        assert_eq!(v["hr_bpm"].as_array().unwrap().len(), 3);
+        assert_eq!(v["hr_bpm_strict"].as_array().unwrap().len(), 1);
+        assert_eq!(v["hr_bpm_unflagged"].as_array().unwrap().len(), 2);
+        let v = decode_green_ibi_quality(&[100, 0b1100_1000 | 5]).unwrap();
+        assert_eq!(v["quality"][0], 1);
+        assert_eq!(v["ibi_ms"][0], 100 * 8 + 5);
+        // spo2 header: beat_index 3, offset 5 * 128 ms, flush
+        let v = decode_spo2(&[0x53, 98, 97, 0xff]).unwrap();
+        assert_eq!((v["beat_index"].as_u64(), v["beat_offset_ms"].as_u64()), (Some(3), Some(640)));
+        assert_eq!(v["flush"], true);
+        // motion period: low nibble is the sequence number
+        assert_eq!(decode_motion_period(&[0x07, 0xff]).unwrap()["sequence_number"], 7);
+    }
+
+    #[test]
+    fn decodes_sleep_summaries_2_to_4() {
+        // 12 min wake, 100 rem, 400 light, 300 deep (30 s periods); lowest HR 50 at 200
+        let b = hex::decode("1800640090012c01c8003246130a").unwrap();
+        let v = decode_sleep_summary_2(&b).unwrap();
+        assert_eq!(v["wake_30s"], 0x18);
+        assert_eq!((v["rem_30s"].as_u64(), v["light_30s"].as_u64(), v["deep_30s"].as_u64()), (Some(100), Some(400), Some(300)));
+        assert_eq!((v["lowest_hr_time_30s"].as_u64(), v["lowest_hr"].as_u64()), (Some(200), Some(50)));
+        assert_eq!(v["sleep_quality_score"], 0x46);
+        assert_eq!(v["wake_up_count"], 0x13);
+        assert!(decode_sleep_summary_2(&b[..13]).is_none());
+        // 16 breaths/min (128>>3), sd 2, HR 58 (0x1d0>>3), midpoint 450, 100 restless periods
+        let v = decode_sleep_summary_3(&hex::decode("8010d001c2010000640000").unwrap()).unwrap();
+        assert_eq!((v["average_breath_rate"].as_u64(), v["std_dev_breath_rate"].as_u64()), (Some(16), Some(2)));
+        assert_eq!((v["average_heart_rate"].as_u64(), v["midpoint_of_sleep"].as_u64()), (Some(58), Some(450)));
+        assert_eq!(v["restless_period_count"], 100);
+        let v = decode_sleep_summary_4(&[80, 100, 49, 97, 72, 67, 48]).unwrap();
+        assert_eq!((v["deep_sleep_contrib"].as_u64(), v["efficiency_contrib"].as_u64()), (Some(100), Some(97)));
+        assert_eq!(v["circadian_alignment_contrib"], 48);
+    }
+
+    #[test]
+    fn decodes_spo2_ibi_and_amplitude() {
+        // channel 1, shift 2, beat index 5; intervals 1000, 1008, 992, 1000, 1016, 1000 ms
+        let mut b = vec![0b1010_0101u8];
+        b.extend([125, 126, 124, 125, 127, 125]);
+        b.extend([10, 20, 30, 40, 50, 60]);
+        let v = decode_spo2_ibi_amplitude(&b).unwrap();
+        assert_eq!((v["beat_index"].as_u64(), v["channel_id"].as_u64()), (Some(5), Some(1)));
+        assert_eq!(v["ibi_ms"], serde_json::json!([1000, 1008, 992, 1000, 1016, 1000]));
+        assert_eq!(v["amplitude"], serde_json::json!([40, 80, 120, 160, 200, 240]));
+        assert_eq!(v["beat_offsets_ms"], serde_json::json!([-5016, -4008, -3016, -2016, -1000, 0]));
+        assert!(decode_spo2_ibi_amplitude(&b[..12]).is_none());
+    }
+
+    #[test]
+    fn decodes_meas_quality() {
+        // variant 0: -1, -65, -311, 5 as signed 24-bit
+        let b = hex::decode("00ffffff bfffff c9feff 050000".replace(' ', "")).unwrap();
+        let v = decode_meas_quality(&b).unwrap();
+        assert_eq!(v["cqi"], serde_json::json!([-1, -65, -311, 5]));
+        assert_eq!(v["pqi"], serde_json::json!([0, 0, 0, 0]));
+        // variant 1: three samples with a signed pqi byte
+        let b = hex::decode("01 0a0000fe 140000 07 000000 ff".replace(' ', "")).unwrap();
+        let v = decode_meas_quality(&b).unwrap();
+        assert_eq!(v["cqi"][0], 10);
+        assert!(decode_meas_quality(&b[..12]).is_none());
+        assert!(decode_meas_quality(&hex::decode("02ffffffbfffffc9feff050000").unwrap()).is_none());
+    }
+
+    #[test]
+    fn decodes_spo2_dc_stream() {
+        // channel 1, shift 1, beat 3, absolute 40000 then deltas +5, -3, +0 (twice): 40010, 40004, 40004
+        let b1 = [0x80 | 0x40 | 0x10 | 3, 0x40, 0x9c, 0x00, 5, 0xfd, 0];
+        let v = decode_spo2_dc(&b1).unwrap();
+        assert_eq!((v["channel_id"].as_u64(), v["beat_index"].as_u64(), v["shift"].as_u64()), (Some(1), Some(3), Some(1)));
+        assert_eq!(v["absolute"], 40000);
+        assert_eq!(v["deltas"], serde_json::json!([10, -6, 0]));
+        // next event of the same channel continues; channel 0 deltas before an absolute are dropped
+        let b2 = [0x80 | 0x10 | 6, 1, 0xff];
+        let b0 = [0x00, 9];
+        let got = spo2_dc_samples([&b0[..], &b1[..], &b2[..]]);
+        assert_eq!(got[1], vec![40000, 40010, 40004, 40004, 40006, 40004]);
+        assert!(got[0].is_empty());
+        assert!(decode_spo2_dc(&[0x40, 1, 2]).is_none());
+    }
+
+    #[test]
+    fn decodes_ppg_amplitude() {
+        let v = decode_ppg_amplitude(&[0, 0, 5, 0, 4, 0, 3, 0, 1, 0]).unwrap();
+        assert_eq!(v["amplitude"], 0.0);
+        let v = decode_ppg_amplitude(&hex::decode("9c3405000400030001 00".replace(' ', "")).unwrap()).unwrap();
+        assert!((v["amplitude"].as_f64().unwrap() - 0x349c as f64 / 65535.0).abs() < 1e-12);
+        assert_eq!(v["threshold_counts"], serde_json::json!([5, 4, 3, 1]));
+        assert!(decode_ppg_amplitude(&[1]).is_none());
+        assert!(decode_ppg_amplitude(&[0, 0, 1, 0]).unwrap().get("threshold_counts").is_none());
+    }
+
+    #[test]
+    fn boot_segments_split_at_ring_start() {
+        let b = [0u8; 14];
+        let mk = |ds, tag| RawEvent { ring_ds: ds, tag, body: &b };
+        let ev = [mk(5, 0x61), mk(9, 0x61), mk(1, 0x41), mk(3, 0x61), mk(2, 0x41), mk(4, 0x61)];
+        let seg = boot_segments(&ev);
+        assert_eq!(seg.iter().map(|s| s.len()).collect::<Vec<_>>(), vec![2, 2, 2]);
+        assert_eq!(seg[1][0].tag, 0x41);
+        assert!(boot_segments(&[]).is_empty());
+        // a leading ring_start does not make an empty segment
+        assert_eq!(boot_segments(&ev[2..]).len(), 2);
     }
 
     #[test]
@@ -1787,12 +2339,28 @@ mod tests {
     }
 
     #[test]
-    fn decodes_synthetic_phone_time_sync_preserving_source() {
+    fn decodes_phone_anchor_time_sync_preserving_source() {
         let mut body = 1_787_733_221u32.to_le_bytes().to_vec();
         body.extend_from_slice(b"phone");
         let v = decode_time_sync(&body).unwrap();
         assert_eq!(v["unix_time"].as_u64().unwrap(), 1_787_733_221);
         assert_eq!(v["source"].as_str(), Some("phone"));
+        assert!(v.get("timezone_s").is_none());
+    }
+
+    #[test]
+    fn decodes_time_sync_timezone() {
+        // u64 UTC seconds then the time zone in half-hours: +4 h and -5 h
+        let mut body = 1_787_733_221u64.to_le_bytes().to_vec();
+        body.push(8);
+        let v = decode_time_sync(&body).unwrap();
+        assert_eq!(v["unix_time"].as_u64().unwrap(), 1_787_733_221);
+        assert_eq!(v["timezone_s"].as_i64(), Some(14_400));
+        *body.last_mut().unwrap() = 0xf6;
+        assert_eq!(decode_time_sync(&body).unwrap()["timezone_s"].as_i64(), Some(-18_000));
+        // outside the range -23..=27: no zone
+        *body.last_mut().unwrap() = 40;
+        assert!(decode_time_sync(&body).unwrap().get("timezone_s").is_none());
     }
 
     #[test]
@@ -1802,7 +2370,10 @@ mod tests {
         // the same ring: firmware 2.12.3, bootloader 1.0.1, API 2.1.0.
         let v = decode_ring_start(&hex::decode("0400000032020c03010001020100").unwrap()).unwrap();
         assert_eq!(v["reason"].as_u64().unwrap(), 4);
-        assert_eq!(v["unknown_byte_4"].as_u64().unwrap(), 0x32);
+        assert_eq!(v["flags"].as_u64().unwrap(), 0x32);
+        assert_eq!(v["factory_reset"], true);
+        assert_eq!(v["hard_fault"], false);
+        assert_eq!(v["ring_type"].as_u64().unwrap(), 6);
         assert_eq!(v["firmware_version"].as_str().unwrap(), "2.12.3");
         assert_eq!(v["bootloader_version"].as_str().unwrap(), "1.0.1");
         assert_eq!(v["api_version"].as_str().unwrap(), "2.1.0");
@@ -1876,8 +2447,9 @@ mod tests {
         assert_eq!(v["motion_count"].as_u64().unwrap(), 3);
         assert_eq!(v["sleep_state"].as_i64().unwrap(), 1);
         assert_eq!(v["cv"].as_f64().unwrap(), 0.5);
-        // Native range guards: motion_count >= 120 and sleep_state >= 3 are rejected.
-        assert!(decode_sleep_period_info(&[104, 0, 0, 0, 0, 0, 120, 1, 0, 0]).is_none());
+        // Range guards: motion_count > 120 and sleep_state >= 3 are rejected.
+        assert!(decode_sleep_period_info(&[104, 0, 0, 0, 0, 0, 120, 1, 0, 0]).is_some());
+        assert!(decode_sleep_period_info(&[104, 0, 0, 0, 0, 0, 121, 1, 0, 0]).is_none());
         assert!(decode_sleep_period_info(&[104, 0, 0, 0, 0, 0, 3, 3, 0, 0]).is_none());
         assert!(decode_sleep_period_info(&[0; 9]).is_none());
     }

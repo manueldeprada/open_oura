@@ -19,7 +19,9 @@ use oura_protocol::events::RingEvent;
 /// synthetic phone `time_sync` (`0x42`) provenance and valid existing JSON.
 /// Version 3 backfills `0x7f` (real steps part 2), `0x73` (EHR trace group),
 /// `feature_session` status names/payloads, and `0x47` regularity.
-/// Version 4 re-decodes `debug_data` (`0x61`) records with the subtype decoders.
+/// Version 4 re-decodes `debug_data` (`0x61`) with the subtype decoders, and the records of the
+/// decoders added with them (validity of green beats, `ring_start` flags, time zone of `time_sync`,
+/// ring sleep summaries, SpO2, on-demand, BLE connection and self test events).
 pub const DECODER_VERSION: i64 = 4;
 
 /// Default number of event rows processed per transaction during `redecode`.
