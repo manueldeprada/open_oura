@@ -106,6 +106,33 @@ impl Zones {
         }
     }
 
+    /// The zone in force from each instant on, as `(unix, hours)` steps oldest first, for clients
+    /// that place instants themselves. The first step is at Unix 0 and also holds for earlier
+    /// instants; phone clock changes are included up to `until`, and from `until` on a client uses
+    /// the phone's own zone. `at(t)` is the hours of the last step at or before `t` for `t < until`.
+    pub fn history(&self, until: f64) -> Vec<(f64, f64)> {
+        let mut out: Vec<(f64, f64)> = Vec::new();
+        let mut push = |t: f64, h: f64| {
+            if out.last().map_or(true, |l: &(f64, f64)| (l.1 - h).abs() > 1e-9) {
+                out.push((t, h));
+            }
+        };
+        // without a ring zone every instant has `phone_h`, as in `at`
+        let Some(&(newest, _)) = self.raw.last() else {
+            push(0.0, self.phone_h);
+            return out;
+        };
+        push(0.0, self.changes[0].1);
+        for &(t, h) in self.changes[1..].iter().filter(|c| c.0 < newest) {
+            push(t, h);
+        }
+        push(newest, self.phone_at(newest));
+        for &(t, h) in self.phone_steps.iter().filter(|s| s.0 > newest && s.0 < until) {
+            push(t, h);
+        }
+        out
+    }
+
     /// The zone of each local date from `first_unix` to `last_unix`, keyed `YYYY-MM-DD`, when it
     /// differs from the phone's. Dates are taken at local noon.
     pub fn day_zones(&self, first_unix: f64, last_unix: f64) -> BTreeMap<String, f64> {
@@ -190,6 +217,38 @@ mod tests {
         let z = Zones::from_events(&events, 3.0);
         assert_eq!(z.at(1_500.0), 3.0);
         assert!(z.day_zones(0.0, 1e6).is_empty());
+    }
+
+    /// `history` agrees with `at` at every instant before `until`.
+    fn assert_history_matches(z: &Zones, until: f64) {
+        let h = z.history(until);
+        assert_eq!(h[0].0, 0.0);
+        let mut t = 0.0;
+        while t < until {
+            let step = h.iter().rev().find(|s| s.0 <= t).unwrap();
+            assert_eq!(step.1, z.at(t), "at {t}: {h:?}");
+            t += 250.0;
+        }
+    }
+
+    #[test]
+    fn history_lists_the_zone_of_every_instant() {
+        let trip = vec![sync(1_000, -14_400), sync(1_100, -14_400), sync(20_000, 10_800)];
+        assert_history_matches(&Zones::from_events(&trip, 3.0), 30_000.0);
+        let z = Zones::from_events(&[sync(1000, 7200), sync(5000, 3600)], 1.0).with_phone_steps(vec![(0.0, 2.0), (3000.0, 1.0)]);
+        assert_history_matches(&z, 10_000.0);
+        assert_eq!(z.history(10_000.0), vec![(0.0, 2.0), (3000.0, 1.0)]);
+        // one sync, then the phone's zone and a clock change it already knows
+        let z = Zones::from_events(&[sync(1000, 7200)], 1.0).with_phone_steps(vec![(0.0, 2.0), (3000.0, 1.0)]);
+        assert_history_matches(&z, 10_000.0);
+        // the phone has moved to +11 since the ring's last sync at +1
+        let z = Zones::from_events(&[sync(1000, 3600), sync(20_000, 3600)], 11.0);
+        assert_history_matches(&z, 30_000.0);
+        assert_eq!(z.history(30_000.0), vec![(0.0, 1.0), (20_000.0, 11.0)]);
+        // no ring zone: the phone's zone everywhere
+        let z = Zones::fixed(1.0).with_phone_steps(vec![(0.0, 1.0), (5000.0, 2.0)]);
+        assert_history_matches(&z, 10_000.0);
+        assert_eq!(z.history(10_000.0), vec![(0.0, 1.0)]);
     }
 
     #[test]
