@@ -9,6 +9,7 @@ use oura_protocol::auth::{encrypt_nonce, AuthResult};
 use oura_protocol::device::{self, Battery, Capability, DeviceInfo};
 use oura_protocol::events::RingEvent;
 use oura_protocol::protocol::{self, feature, feature_mode, Packet};
+use oura_protocol::ring_notification;
 
 /// Default quiet window for collecting responses to a request.
 pub const DEFAULT_QUIET: Duration = Duration::from_millis(1500);
@@ -148,6 +149,33 @@ impl FeatureStatus {
             subscription: p.payload[5],
         })
     }
+}
+
+/// The `0x13` reply to a time sync: `13 05 <clock u32 LE> <flag>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeSyncReply {
+    /// The ring clock in deciseconds, the unit of event timestamps and the sync cursor.
+    pub ring_clock_ds: u32,
+    /// `1` after a ring reset.
+    pub flag: u8,
+}
+
+impl TimeSyncReply {
+    fn parse(p: &Packet) -> Option<Self> {
+        let b = p.payload.get(..5)?;
+        Some(Self {
+            ring_clock_ds: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            flag: b[4],
+        })
+    }
+}
+
+/// What [`OuraClient::open_link`] got back.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenLink {
+    pub ble_mode_status: u8,
+    pub time: Option<TimeSyncReply>,
+    pub notification_status: u8,
 }
 
 /// High-level client over any [`Transport`].
@@ -395,21 +423,61 @@ impl<T: Transport> OuraClient<T> {
     }
 
     async fn sync_time_with_tz(&self, timezone_half_hours: i8) -> Result<()> {
+        self.sync_time_reply(timezone_half_hours).await?;
+        Ok(())
+    }
+
+    /// [`Self::sync_time_app`], returning the ring's reply: its clock and flag.
+    pub async fn sync_time_app_reply(&self) -> Result<Option<TimeSyncReply>> {
+        self.sync_time_reply(local_utc_offset_half_hours()).await
+    }
+
+    async fn sync_time_reply(&self, timezone_half_hours: i8) -> Result<Option<TimeSyncReply>> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         // The reply is tag 0x13 (request + 1); ending on it saves the 1.5 s quiet window.
         // An unexpected reply still falls back to that window.
-        self.request_tag(&protocol::req_sync_time(now, timezone_half_hours), 0x13)
+        let packets = self
+            .request_tag(&protocol::req_sync_time(now, timezone_half_hours), 0x13)
             .await?;
-        Ok(())
+        Ok(Self::find(&packets, 0x13).and_then(TimeSyncReply::parse))
     }
 
-    /// Enable the async notification flags so the ring pushes events.
-    pub async fn set_notification(&self, flags: u8) -> Result<()> {
-        self.request(&protocol::req_set_notification(flags)).await?;
-        Ok(())
+    /// Enable the ring notifications in `flags` (`1c 01 <flags>`, reply `1d`); see
+    /// [`ring_notification`]. Returns the ring's status byte (0 is success).
+    pub async fn set_notification(&self, flags: u8) -> Result<u8> {
+        let packets = self
+            .request_tag(&protocol::req_set_notification(flags), 0x1d)
+            .await?;
+        Self::find(&packets, 0x1d)
+            .and_then(|p| p.payload.first().copied())
+            .ok_or_else(|| Error::Protocol("no SetNotification reply".into()))
+    }
+
+    /// `SetBleMode` (`16 01 <mode>`, reply `17 01 <status>`); see [`protocol::ble_mode`].
+    /// Returns the ring's status byte (0 is success).
+    pub async fn set_ble_mode(&self, mode: u8) -> Result<u8> {
+        let packets = self
+            .request_tag(&protocol::req_set_ble_mode(mode), 0x17)
+            .await?;
+        Self::find(&packets, 0x17)
+            .and_then(|p| p.payload.first().copied())
+            .ok_or_else(|| Error::Protocol("no SetBleMode reply".into()))
+    }
+
+    /// Set up a link to stay open the way the official app leaves it in the background:
+    /// authenticate, `SetBleMode` `mode`, time sync, then ring notifications on. The ring
+    /// then pushes [`ring_notification`] frames on this link. `docs/ring-link-lifetime.md`.
+    pub async fn open_link(&self, key: &[u8; 16], mode: u8) -> Result<OpenLink> {
+        self.authenticate(key).await?;
+        let ble_mode_status = self.set_ble_mode(mode).await?;
+        let time = self.sync_time_app_reply().await?;
+        let notification_status = self
+            .set_notification(ring_notification::APP_NOTIFICATION_MASK)
+            .await?;
+        Ok(OpenLink { ble_mode_status, time, notification_status })
     }
 
     /// Apply the capture configuration after authenticating: notification flags `0xbf`,
@@ -448,12 +516,12 @@ impl<T: Transport> OuraClient<T> {
             // a 15 ms connection interval instead of ~30 ms, so a batch finishes faster. The mode
             // lasts only for the BLE connection. Best effort: a refusal costs speed only.
             let _ = self
-                .request_tag(&protocol::req_stream_subscribe(0x02), 0x17)
+                .request_tag(&protocol::req_set_ble_mode(protocol::ble_mode::CONNECT), 0x17)
                 .await;
             tracing::debug!("registered stream only for hardware_id={hw:?}");
             return Ok(());
         }
-        self.request_tag(&protocol::req_stream_subscribe(0x02), 0x17)
+        self.request_tag(&protocol::req_set_ble_mode(protocol::ble_mode::CONNECT), 0x17)
             .await?;
         // Official app category masks observed by open_ring. These are
         // registrations, not feature-mode changes.
@@ -667,6 +735,58 @@ impl<T: Transport> OuraClient<T> {
             events_synced: total,
             next_cursor: start,
         })
+    }
+
+    /// Read the ring's stored history again from `from` (deciseconds) without moving any
+    /// checkpoint: for re-reading a range a sync lost and for checking stored events against
+    /// the ring. GetEvent is cursor-addressed and the ring keeps roughly ten days of history,
+    /// so a range inside that window can be read any number of times. Reads at most
+    /// `max_batches` batches of up to `max_events` events and stops at the first batch that
+    /// reaches `until`, or when the ring has nothing after the cursor. Returns the events in
+    /// ring order; events past `until` in the last batch are included.
+    pub async fn read_history(
+        &self,
+        from: u32,
+        until: u32,
+        max_events: u8,
+        max_batches: u32,
+    ) -> Result<Vec<RingEvent>> {
+        let batch_terminal = |p: &Packet| {
+            p.tag == 0x11 || (p.tag == 0x2f && matches!(p.payload.first(), Some(0x42) | Some(0x00)))
+        };
+        let mut start = from;
+        let mut events = Vec::new();
+        let mut use_extended = true;
+        for _ in 0..max_batches.max(1) {
+            let mut packets = Vec::new();
+            if use_extended {
+                let ext = self
+                    .request_batch(
+                        &protocol::req_ext_get_event((start as u64) * 100, max_events as u16, 0),
+                        batch_terminal,
+                    )
+                    .await?;
+                if ext.iter().any(|p| p.tag == 0x2f && p.payload.first().copied() == Some(0x00)) {
+                    use_extended = false;
+                } else {
+                    packets = ext;
+                }
+            }
+            if !use_extended {
+                packets = self
+                    .request_batch(&protocol::req_get_event(start, max_events, -1), batch_terminal)
+                    .await?;
+            }
+            let batch = validate_batch(decode_batch(&packets)?, start);
+            let progressed = batch.progressed(start);
+            let reached = batch.events.iter().any(|e| e.timestamp >= until);
+            events.extend(batch.events);
+            if !progressed || reached {
+                break;
+            }
+            start = batch.next_cursor;
+        }
+        Ok(events)
     }
 
     // --- live / latest -----------------------------------------------------
@@ -944,10 +1064,10 @@ impl<T: Transport> OuraClient<T> {
 
         let stream_result: Result<()> = async {
             self.transport
-                .write(&protocol::req_stream_subscribe(0x02))
+                .write(&protocol::req_set_ble_mode(protocol::ble_mode::CONNECT))
                 .await?;
             self.transport
-                .write(&protocol::req_set_notification(0xbf))
+                .write(&protocol::req_set_notification(ring_notification::APP_NOTIFICATION_MASK))
                 .await?;
             self.send_live_hr_burst().await?;
 
@@ -1412,6 +1532,25 @@ mod tests {
         let outcome = client.drain_events(0, |_| true, |_| true).await.unwrap();
         assert_eq!(outcome.events_synced, 2);
         assert_eq!(outcome.next_cursor, 3);
+    }
+
+    #[tokio::test]
+    async fn read_history_reads_a_range_and_stops_at_its_end() {
+        // A Gen 3 ring without the extended request: two legacy batches of two events
+        // cover 100..=400 ds; the second reaches `until` = 300, so no third request.
+        let mock = MockTransport::new();
+        mock.on("2f0c410010270000000000000200", &["2f020041"]);
+        mock.on(
+            "10096400000002ffffffff",
+            &["43086400000074657374", "4308c800000074657374", "1106000000000000"],
+        );
+        mock.on(
+            "1009c900000002ffffffff",
+            &["43082c01000074657374", "43089001000074657374", "1106000000000000"],
+        );
+        let client = OuraClient::new(mock).with_quiet(Duration::from_millis(20));
+        let events = client.read_history(100, 300, 2, 5).await.unwrap();
+        assert_eq!(events.iter().map(|e| e.timestamp).collect::<Vec<_>>(), vec![100, 200, 300, 400]);
     }
 
     #[tokio::test]

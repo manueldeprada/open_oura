@@ -334,6 +334,11 @@ impl BleTransport {
         self.peripheral.disconnect().await?;
         Ok(())
     }
+
+    /// Whether the link is still up (false once either side has closed it).
+    pub async fn is_connected(&self) -> bool {
+        self.peripheral.is_connected().await.unwrap_or(false)
+    }
 }
 
 #[async_trait::async_trait]
