@@ -9,4 +9,11 @@
 //! open_oura's own heuristics; app-level activity classification now lives in
 //! `open_health`.)
 
+pub mod bedtime_window;
+pub mod heart_rate;
+pub mod hypnogram;
+pub mod model_inputs;
+pub mod night_breathing;
+pub mod night_end;
 pub mod ported;
+pub mod symptoms;

@@ -2,7 +2,8 @@
 
 What each metric in `crates/oura-analysis` computes, its inputs and outputs, and its parameters. The code in
 `crates/oura-analysis/src/ported/` is the reference; this page describes the behavior of that implementation.
-Status per metric is in [README.md](README.md).
+Status per metric is in [README.md](README.md); call signatures are in
+[`crates/oura-analysis/README.md`](../../crates/oura-analysis/README.md).
 
 **Conventions.** Times are Unix seconds or milliseconds as stated; ring times are deciseconds. Sleep stages use
 codes 1 deep, 2 light, 3 REM, 4 awake (0 is missing and reads as awake). A "30 s epoch" is one stage or one motion

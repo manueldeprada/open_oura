@@ -13,6 +13,7 @@ pub mod activity_score;
 pub mod baseline;
 pub mod bedtime;
 pub mod bedtime_inputs;
+pub mod bedtime_replay;
 pub mod breathing_rate;
 pub mod daily;
 pub mod ibi_correction;

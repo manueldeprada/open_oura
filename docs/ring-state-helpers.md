@@ -1,7 +1,7 @@
 # Ring state helpers
 
-Pure helpers over stored events that say what state the ring was in: where it lost data and how its
-battery discharged.
+Pure helpers over stored events that say what state the ring was in: where it lost data, how its
+battery discharged, and which sleep windows the bedtime detector gives when it runs after each sync.
 
 ## Data coverage (`oura_protocol::ring_coverage`)
 
@@ -61,3 +61,24 @@ Each function takes `(ring ds, captured unix, body)` rows in ring-time order and
 (disconnect reasons, error rates, sync throughput), `self_test_boot` (the newest boot's tests),
 `motion_modes` (accelerometer modes of a day), `perfusion` (amplitude over DC per optical channel) and
 `fit` (the newest signal quality ranked against the ring's own last 14 days).
+
+## Bedtime replay (`oura_analysis::ported::bedtime_replay`)
+
+`replay(events, clock, state, cut)` runs the bedtime detector (`ported::bedtime_inputs`) after each
+sync and returns the stored periods as `Window { start_ms, end_ms, start_ds, end_ds, captured_unix }`.
+
+- A sync is a group of events (`bedtime_inputs::is_batch_event`) whose capture times differ by at
+  most `SYNC_GAP_S` (120 s) from the previous one. A sync with no motion or temperature event gives
+  no batch.
+- `BedtimeState` is what the detector keeps from one call to the next: stored periods with the
+  capture time of the sync that stored them, the unsettled periods, the gate and the capture time of the
+  newest sync replayed. A call with a state replays only the syncs captured after it. The kept state is
+  the one after the last sync whose newest event is more than `SYNC_GAP_S` before `cut`, because a later
+  event can still belong to a newer sync. The serialized form is the cache format of the callers: keep
+  the field order.
+- `set_sync_cuts(Some(cuts))` replaces the capture-time split with named cuts (ring time): batch `i`
+  holds the events after cut `i - 1` up to cut `i`, the detector stores periods append only, and no
+  state is kept. For comparing with captures of an app that served events in batches.
+- `set_previous_rule(PreviousRule::LatestEnd)` runs the detector with the earlier rule for previous
+  bedtimes (a new period does not grow over the ones it overlaps), and no state is kept. For comparing
+  with captures made under that rule. The default is `PreviousRule::Grow`.

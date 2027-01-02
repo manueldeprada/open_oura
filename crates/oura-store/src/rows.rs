@@ -7,7 +7,8 @@ use crate::Result;
 
 /// The decoded rows `(ring timestamp in deciseconds, tag, decoded json, captured unix)` of the
 /// given `tags`, captured at or after `captured_since` when set, in the order the rows were
-/// stored by id. Rows without decoded JSON are left out. Phone anchors are not included.
+/// stored by id. Rows without decoded JSON are left out. Phone anchors are not included; see
+/// [`crate::ring_clock::ring_clock`] for the clock.
 pub fn decoded(db: &Path, tags: &[u8], captured_since: Option<i64>) -> Result<Vec<(i64, u8, String, i64)>> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     let list = tags.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
