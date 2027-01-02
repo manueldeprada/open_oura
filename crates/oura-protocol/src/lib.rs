@@ -5,7 +5,14 @@
 //! into typed physiological samples. It has no Bluetooth, async, or storage deps,
 //! so it is fully unit-testable.
 pub mod auth;
+pub mod ble_connection;
+pub mod debug_data;
 pub mod device;
 pub mod events;
+pub mod gaps;
+pub mod on_demand;
+pub mod ring_sleep;
+pub mod self_test;
+pub mod time_zone;
 pub mod protocol;
 pub mod ring_clock;
