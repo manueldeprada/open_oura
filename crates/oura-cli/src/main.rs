@@ -85,6 +85,9 @@ enum Command {
     Events,
     /// Re-run decoders over already-stored raw event bodies (offline).
     Redecode,
+    /// Battery drain by power state, capacity per charge, event gaps, the ring's sleep summaries
+    /// and time zones, computed from the stored events (offline).
+    RingReport,
     /// RData bulk raw-sampler control: `state` (read), `stop`/`clear` (teardown),
     /// `probe` (arm ACM-50 ~30 s, measure data rate + battery, auto-teardown).
     /// `probe` writes a persistent flash session but always tears itself down
@@ -135,6 +138,29 @@ enum Command {
     },
     /// Read the real on-ring MODE/status of the data features (what's actually on).
     FeatureStatus,
+    /// Hold a link open and silent, log what the ring sends and when the link closes, then
+    /// read the ring's own records of that link (`docs/ring-link-lifetime.md`).
+    LinkProbe {
+        /// Minutes to keep the link silent before closing it.
+        #[arg(long, default_value_t = 20)]
+        minutes: u64,
+        /// SetBleMode value sent after authentication (0 background, 2 the connect-time value of the official client).
+        #[arg(long, default_value_t = 0)]
+        mode: u8,
+        /// Send nothing at all, not even authentication.
+        #[arg(long)]
+        no_auth: bool,
+        /// Skip the second connection that reads the ring's records of the probe link.
+        #[arg(long)]
+        no_readback: bool,
+        /// Seconds to keep retrying the connect while another phone holds the ring.
+        #[arg(long, default_value_t = 300)]
+        connect_for: u64,
+        /// Only read the ring's link records from this ring clock (deciseconds), e.g. the
+        /// clock an earlier probe printed.
+        #[arg(long)]
+        readback_from: Option<u32>,
+    },
 }
 
 fn feature_mode_name(mode: u8) -> &'static str {
@@ -293,6 +319,7 @@ async fn main() -> Result<()> {
         Command::SleepAnalyze { force } => cmd_sleep_analyze(&cli, &key, *force).await,
         Command::Rdata { action } => cmd_rdata(&cli, &key, action).await,
         Command::Events => cmd_events(&cli).await,
+        Command::RingReport => cmd_ring_report(&cli),
         Command::Redecode => {
             let store = Store::open(&cli.db)?;
             let (decoded, total) = store.redecode()?;
@@ -306,7 +333,99 @@ async fn main() -> Result<()> {
         Command::Subscribe { feature, mode } => cmd_subscribe(&cli, &key, feature, mode).await,
         Command::FeatureMode { feature, mode } => cmd_feature_mode(&cli, &key, feature, mode).await,
         Command::FeatureStatus => cmd_feature_status(&cli, &key).await,
+        Command::LinkProbe { minutes, mode, no_auth, no_readback, connect_for, readback_from } => {
+            match readback_from {
+                Some(from) => link_readback(&cli, key.as_ref().ok_or_else(|| anyhow!("needs --key-file"))?, *from, *from + 600, *connect_for).await,
+                None => cmd_link_probe(&cli, &key, *minutes, *mode, *no_auth, *no_readback, *connect_for).await,
+            }
+        }
     }
+}
+
+/// Offline report from stored raw events: see `oura_protocol::{power, battery_health, gaps,
+/// ring_sleep, time_zone}`. Times are ring time (restarts at a reboot), shown as hours or minutes.
+fn cmd_ring_report(cli: &Cli) -> Result<()> {
+    use oura_protocol::events::RawEvent;
+    use oura_protocol::{battery_health, gaps, power, ring_sleep, time_zone};
+    let store = Store::open_read_only(&cli.db)?;
+    let rows = store.raw_events(&[0x61, 0x6b, 0x6e, 0x41, 0x42, 0x76, 0x4c, 0x4f, 0x58])?;
+    let events: Vec<RawEvent> = rows.iter().map(|(d, t, b)| RawEvent { ring_ds: *d, tag: *t, body: b }).collect();
+
+    println!("Battery drain by power state");
+    match power::drain_by_state(&events) {
+        Some(r) => {
+            println!(
+                "  {} intervals, R2 {:.2}, mean discharge {:.0} uA (+{:.0} uA the gauge current misses)",
+                r.intervals,
+                r.r2,
+                r.mean_discharge_ua,
+                power::UNMEASURED_DRAIN_UA
+            );
+            for s in &r.shares {
+                println!(
+                    "  {:<28} {:>7.1} h {:>8.1} uA {:>9.0} uAh {:>5.1}%",
+                    s.label, s.hours, s.mean_current_ua, s.charge_uah, s.share * 100.0
+                );
+            }
+        }
+        None => println!("  not enough fuel gauge and power state records"),
+    }
+
+    println!("Battery health");
+    for e in battery_health::capacity_estimates(&events) {
+        println!(
+            "  charge {:.0} to {:.0}% (+{:.0} uAh): full capacity {:.1} mAh",
+            e.soc_start, e.soc_end, e.delta_uah, e.full_capacity_uah / 1000.0
+        );
+    }
+    if let Some((cycles, cap)) = battery_health::cycles_and_full_capacity(&events) {
+        println!("  {cycles:.2} cycles, full capacity register {:.1} mAh", cap / 1000.0);
+    }
+
+    println!("Event gaps");
+    let g = gaps::find_gaps(&events);
+    let lost: Vec<_> = g.iter().filter(|x| x.kind == gaps::GapKind::LostEvents).collect();
+    println!("  {} lost-event gaps, {} measurement pauses", lost.len(), g.len() - lost.len());
+    for x in lost.iter().take(20) {
+        println!("  tag 0x{:02x} channel {:?} at {:.1} h: {:?} events missing", x.tag, x.channel, x.ring_ds as f64 / 36000.0, x.missing_events);
+    }
+
+    println!("Ring sleep summaries");
+    for s in ring_sleep::join_sleep_summaries(&events) {
+        println!(
+            "  window {:.1} h: sleep {:.0} min (rem {:.0}, light {:.0}, deep {:.0}), lowest HR {} bpm, latency {:.0} min, wake-ups {}",
+            s.window_s() / 3600.0,
+            s.total_sleep_s() as f64 / 60.0,
+            s.rem_s as f64 / 60.0,
+            s.light_s as f64 / 60.0,
+            s.deep_s as f64 / 60.0,
+            s.lowest_hr,
+            s.latency_s as f64 / 60.0,
+            s.wake_up_count
+        );
+    }
+
+    println!("Factory hardware test runs");
+    let parts: Vec<&[u8]> = events.iter().filter(|e| e.tag == 0x61 && e.body.first() == Some(&0x26)).map(|e| e.body).collect();
+    for r in oura_protocol::debug_data::hardware_test_results(parts) {
+        println!(
+            "  {:<24} {:>3} s  average {:>6} min {:>6} max {:>7}  {:.2} C  {} to {} mV",
+            oura_protocol::debug_data::hardware_test_name(r.test_id).unwrap_or("unknown"),
+            r.test_duration_s,
+            r.average_current,
+            r.minimum_current,
+            r.maximum_current,
+            r.temperature_c,
+            r.start_vbat_mv,
+            r.end_vbat_mv
+        );
+    }
+
+    println!("Time zones");
+    for z in time_zone::zone_changes(&events) {
+        println!("  from ring time {:.1} h: UTC{:+.1}", z.ring_ds as f64 / 36000.0, z.timezone_s as f64 / 3600.0);
+    }
+    Ok(())
 }
 
 /// Subscribe a feature capability via SetFeatureSubscription (needs auth).
@@ -533,7 +652,7 @@ async fn cmd_pair(cli: &Cli) -> Result<()> {
     let result = client.authenticate(&key).await.context("verifying auth")?;
     println!("Authenticated: {result:?}");
     match client.battery().await {
-        Ok(b) => println!("Battery: {}%", b.percent),
+        Ok(b) => println!("Battery: {}% (progress {}, recommended {}, tail {:02x?})", b.percent, b.charging_progress, b.charging_recommended, b.tail),
         Err(e) => println!("Battery: <{e}>"),
     }
 
@@ -572,7 +691,7 @@ async fn cmd_info(cli: &Cli, key: &Option<[u8; 16]>) -> Result<()> {
 
     if maybe_auth(&client, key).await? {
         match client.battery().await {
-            Ok(b) => println!("Battery  : {}%", b.percent),
+            Ok(b) => println!("Battery  : {}% (progress {}, recommended {}, tail {:02x?})", b.percent, b.charging_progress, b.charging_recommended, b.tail),
             Err(e) => println!("Battery  : <{e}>"),
         }
     } else {
@@ -1292,4 +1411,176 @@ mod tests {
         assert!(stream[0].2.contains("\"unix_time\":1789056420"), "{}", stream[0].2);
         assert!(stream[0].2.contains("\"source\":\"phone\""), "{}", stream[0].2);
     }
+}
+
+/// Connect, retrying until `seconds` have passed: a phone with a pending connection to the
+/// ring takes it back within seconds of each disconnect, so one attempt often loses.
+async fn connect_retrying(cli: &Cli, seconds: u64) -> Result<OuraClient<BleTransport>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    loop {
+        match connect(cli).await {
+            Ok(client) => return Ok(client),
+            Err(e) if std::time::Instant::now() < deadline => {
+                eprintln!("connect failed ({e:#}); retrying");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn unix_now_f64() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+async fn cmd_link_probe(
+    cli: &Cli,
+    key: &Option<[u8; 16]>,
+    minutes: u64,
+    mode: u8,
+    no_auth: bool,
+    no_readback: bool,
+    connect_for: u64,
+) -> Result<()> {
+    use oura_link::transport::Transport;
+    use oura_protocol::ring_notification;
+    let key = match (key, no_auth) {
+        (_, true) => None,
+        (Some(k), false) => Some(*k),
+        (None, false) => return Err(anyhow!("link-probe needs --key-file (or --no-auth)")),
+    };
+    let client = connect_retrying(cli, connect_for).await?;
+    let up = std::time::Instant::now();
+    let up_unix = unix_now_f64();
+    let mut rx = client.transport().subscribe();
+    println!("link up at unix {up_unix:.1}");
+
+    let mut clock0 = None;
+    if let Some(k) = &key {
+        let open = client.open_link(k, mode).await.context("opening the link")?;
+        clock0 = open.time.map(|t| t.ring_clock_ds);
+        println!(
+            "{:7.1} s  authenticated; SetBleMode {mode} status {}, SetNotification 0x{:02x} status {}, ring clock {:?} ds",
+            up.elapsed().as_secs_f64(),
+            open.ble_mode_status,
+            ring_notification::APP_NOTIFICATION_MASK,
+            open.notification_status,
+            clock0
+        );
+    } else {
+        println!("sending nothing");
+    }
+    // battery once, for the record (authenticated only)
+    if key.is_some() {
+        if let Ok(b) = client.battery().await {
+            println!("{:7.1} s  battery {:?}", up.elapsed().as_secs_f64(), b);
+        }
+    }
+
+    let deadline = up + Duration::from_secs(minutes * 60);
+    let mut closed_at = None;
+    let mut notifications = 0u32;
+    let mut last_beat = 0u64;
+    while std::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+            Ok(Ok(frame)) => {
+                let t = up.elapsed().as_secs_f64();
+                match ring_notification::parse(&frame) {
+                    Some(n) => {
+                        notifications += 1;
+                        println!("{t:7.1} s  ring notification {} {:?}  ({})", n.name(), n, hex::encode(&frame));
+                    }
+                    None => println!("{t:7.1} s  frame {}", hex::encode(&frame)),
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(_)) => {
+                closed_at = Some(up.elapsed().as_secs_f64());
+                break;
+            }
+            Err(_) => {
+                // btleplug's `is_connected` has been seen to hang on macOS; the ring's own
+                // `0x5b` records read back afterwards say when and by whom the link closed.
+                match tokio::time::timeout(Duration::from_secs(2), client.transport().is_connected()).await {
+                    Ok(false) => {
+                        closed_at = Some(up.elapsed().as_secs_f64());
+                        break;
+                    }
+                    Ok(true) => {}
+                    Err(_) => eprintln!("{:7.1} s  link state query timed out", up.elapsed().as_secs_f64()),
+                }
+                let t = up.elapsed().as_secs();
+                if t > 0 && t % 60 == 0 && t != last_beat {
+                    last_beat = t;
+                    println!("{:7.1} s  silent, link up", up.elapsed().as_secs_f64());
+                }
+            }
+        }
+    }
+    match closed_at {
+        Some(t) => println!("{t:7.1} s  link closed by the ring or the radio, not by the probe"),
+        None => {
+            println!("{:7.1} s  still open; closing it", up.elapsed().as_secs_f64());
+            let _ = client.transport().disconnect().await;
+        }
+    }
+    println!("{notifications} ring notification(s)");
+
+    let (Some(clock0), false) = (clock0, no_readback) else { return Ok(()) };
+    drop(client);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    link_readback(cli, key.as_ref().unwrap(), clock0.saturating_sub(600), clock0, connect_for).await
+}
+
+/// Reconnect and print the ring's link (`0x5b`), power state (`0x45`) and gauge (`0x61/0x14`)
+/// records from ring clock `from`, with times relative to `clock0`.
+async fn link_readback(cli: &Cli, key: &[u8; 16], from: u32, clock0: u32, connect_for: u64) -> Result<()> {
+    println!("reconnecting to read the ring's records of the probe link");
+    let client = connect_retrying(cli, connect_for).await?;
+    client.authenticate(key).await.context("authenticating")?;
+    let mut events = Vec::new();
+    client
+        .drain_events(
+            from,
+            |ev| {
+                if matches!(ev.tag, 0x5b | 0x45) || (ev.tag == 0x61 && ev.body.first() == Some(&0x14)) {
+                    events.push(ev.clone());
+                }
+                true
+            },
+            |_| true,
+        )
+        .await
+        .context("reading the ring's records")?;
+    let _ = client.transport().disconnect().await;
+    let rel = |ts: u32| (ts as f64 - clock0 as f64) / 10.0;
+    println!("ring records from clock {from} (times relative to {clock0}):");
+    let mut connected_at = None;
+    for ev in &events {
+        let t = rel(ev.timestamp);
+        match ev.tag {
+            0x5b => {
+                let d = ev.decoded.clone().unwrap_or_default();
+                let kind = d.get("kind").and_then(|k| k.as_str()).unwrap_or("?");
+                if kind.starts_with("ble_connected") {
+                    connected_at = Some(ev.timestamp);
+                }
+                if let (Some(n), Some(start)) = (d.get("connection_event_count").and_then(|v| v.as_u64()), connected_at) {
+                    let dur = (ev.timestamp - start) as f64 / 10.0;
+                    println!("{t:8.1} s  link of {dur:.1} s, {n} connection events, interval {:.1} ms  {d}", dur * 1000.0 / n.max(1) as f64);
+                } else {
+                    println!("{t:8.1} s  {d}");
+                }
+            }
+            0x45 => println!("{t:8.1} s  power state {}", ev.decoded.clone().unwrap_or_default()),
+            _ => {
+                let ua = ev.body.get(5..9).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                println!("{t:8.1} s  gauge current {ua:?} uA");
+            }
+        }
+    }
+    Ok(())
 }

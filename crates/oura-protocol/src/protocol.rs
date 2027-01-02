@@ -157,9 +157,28 @@ pub fn req_sync_time(unix_secs: u64, timezone_half_hours: i8) -> Vec<u8> {
     Packet::new(0x12, payload).encode()
 }
 
-/// Enable/disable the app's history/event stream registration (`0x16`).
-pub fn req_stream_subscribe(mode: u8) -> Vec<u8> {
+/// `SetBleMode` values (`16 01 <mode>`, reply `17 01 <status>`). The mode lasts one
+/// connection. See `docs/ring-link-lifetime.md`.
+pub mod ble_mode {
+    /// Idle mode of a client that runs in the background with the link kept open.
+    pub const BACKGROUND: u8 = 0x00;
+    pub const FOREGROUND: u8 = 0x01;
+    /// The value the official client sends at connect (from its remote configuration); the ring then
+    /// asks for a 15 ms connection interval.
+    pub const CONNECT: u8 = 0x02;
+    /// Named in the official client; not sent by any client here.
+    pub const DISCONNECT: u8 = 0x03;
+    pub const FOREGROUND_LOW_LATENCY: u8 = 0x07;
+}
+
+/// `SetBleMode` (`0x16`): selects the ring's connection mode for this link.
+pub fn req_set_ble_mode(mode: u8) -> Vec<u8> {
     Packet::new(0x16, vec![mode]).encode()
+}
+
+/// Former name of [`req_set_ble_mode`], from when `16 01 02` was read as a stream registration.
+pub fn req_stream_subscribe(mode: u8) -> Vec<u8> {
+    req_set_ble_mode(mode)
 }
 
 /// Subscribe one app event category (`18 03 <category> <flags:u16 LE>`).

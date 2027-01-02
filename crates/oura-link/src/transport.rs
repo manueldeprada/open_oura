@@ -78,6 +78,9 @@ where
     let mut bytes = 0usize;
     loop {
         match tokio::time::timeout(quiet, rx.recv()).await {
+            // A ring notification is not part of any reply; long-lived subscribers of the
+            // transport receive it (`oura_protocol::ring_notification`).
+            Ok(Ok(frame)) if oura_protocol::ring_notification::is_notification(&frame) => continue,
             Ok(Ok(frame)) => {
                 first_ms.get_or_insert_with(|| began.elapsed().as_millis());
                 bytes += frame.len();
@@ -102,6 +105,23 @@ where
         bytes
     ));
     Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mock::MockTransport;
+    use super::*;
+
+    #[tokio::test]
+    async fn ring_notifications_do_not_join_a_reply() {
+        let t = MockTransport::new();
+        // the ring pushes a sync request between the request and its reply
+        t.on("0c00", &["1f0108", "0d0364000000"]);
+        let frames = transact_until(&t, &hex::decode("0c00").unwrap(), Duration::from_millis(50), |f| f[0] == 0x0d)
+            .await
+            .unwrap();
+        assert_eq!(frames, vec![hex::decode("0d0364000000").unwrap()]);
+    }
 }
 
 #[cfg(test)]

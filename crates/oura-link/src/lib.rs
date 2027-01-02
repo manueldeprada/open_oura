@@ -12,5 +12,5 @@ pub mod transport;
 #[cfg(all(windows, feature = "ble"))]
 mod windows_bond;
 
-pub use client::{CaptureFeature, ExerciseStart, OuraClient};
+pub use client::{CaptureFeature, ExerciseStart, OpenLink, OuraClient, TimeSyncReply};
 pub use error::{Error, Result};
